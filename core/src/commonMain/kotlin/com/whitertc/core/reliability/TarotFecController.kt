@@ -13,7 +13,7 @@ class TarotFecController(
     initialMode: TarotFecMode = TarotFecMode.DISABLED,
     windowCapacity: Int = 64,
     val autoLengthPrefix: Boolean = false,
-    val autoAdapt: Boolean = true
+    var autoAdapt: Boolean = true
 ) {
     private val fec = SlidingWindowFec(initialMode.hStep, initialMode.dStep)
     private val encoder = fec.createEncoder().apply {
@@ -25,6 +25,12 @@ class TarotFecController(
     var activeMode: TarotFecMode = initialMode
         private set
     private val lock = Any()
+
+    fun setMode(mode: TarotFecMode) {
+        synchronized(lock) {
+            applyMode(mode)
+        }
+    }
 
     companion object {
         fun isParityPacket(buffer: BufferView, offset: Int = 0): Boolean {

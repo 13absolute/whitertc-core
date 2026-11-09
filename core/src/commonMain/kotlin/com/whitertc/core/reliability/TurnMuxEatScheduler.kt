@@ -129,8 +129,11 @@ class TurnMuxEatScheduler(
     private val clusterCursors = IntArray(2)
 
     @Volatile
-    var isDirectWebRtc: Boolean = false
+    var currentProfile: TransportProfileConfig = TransportProfileResolver.StandardTurnProfile
         private set
+
+    val isDirectWebRtc: Boolean
+        get() = currentProfile.mode == TransportMode.DIRECT_WEBRTC
 
     val directPacer = WebRtcPacingController(
         pacingRateBps = (DIRECT_POLICER_RATE_BPS * 8.0 * initialChannelCount.coerceIn(1, 32)).toLong(),
@@ -142,19 +145,18 @@ class TurnMuxEatScheduler(
         get() = synchronized(pathLock) { paths.size }
 
     /**
-     * Applies a [RelayPacingProfile] to all multiplexed relay paths.
+     * Applies a declarative [TransportProfileConfig] to all multiplexed relay paths.
      */
-    fun applyPacingProfile(profile: RelayPacingProfile) {
+    fun applyProfile(profile: TransportProfileConfig) {
         synchronized(pathLock) {
-            val isDirect = profile.channelRateBps >= DIRECT_POLICER_RATE_BPS
-            isDirectWebRtc = isDirect
+            currentProfile = profile
             directPacer.reset()
             for (p in paths) {
                 p.policerRateBps = profile.channelRateBps
                 p.tokensBytes = max(p.tokensBytes, profile.bucketCapacityBytes)
                 p.safetyGamma = profile.safetyGamma
             }
-            if (isDirect) {
+            if (isDirectWebRtc) {
                 val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
                 directPacer.setPacingRateBps(totalRate)
             }
@@ -162,20 +164,30 @@ class TurnMuxEatScheduler(
     }
 
     /**
+     * Applies a [RelayPacingProfile] to all multiplexed relay paths (backward-compatible).
+     */
+    fun applyPacingProfile(profile: RelayPacingProfile) {
+        val mode = if (profile.channelRateBps >= DIRECT_POLICER_RATE_BPS) {
+            TransportMode.DIRECT_WEBRTC
+        } else {
+            TransportMode.STANDARD_TURN
+        }
+        val base = TransportProfileResolver.resolve(mode)
+        applyProfile(
+            base.copy(
+                channelRateBps = profile.channelRateBps,
+                bucketCapacityBytes = profile.bucketCapacityBytes,
+                safetyGamma = profile.safetyGamma
+            )
+        )
+    }
+
+    /**
      * Toggles between rate-limited relay mode and Direct WebRTC mode (unthrottled / high-capacity).
      */
     fun setDirectWebRtcMode(enabled: Boolean) {
-        if (enabled) {
-            applyPacingProfile(RelayPacingProfile.Direct)
-        } else {
-            applyPacingProfile(
-                RelayPacingProfile(
-                    channelRateBps = DEFAULT_POLICER_RATE_BPS,
-                    bucketCapacityBytes = MAX_POLICER_BURST_BYTES,
-                    recommendedChannels = paths.size
-                )
-            )
-        }
+        val mode = if (enabled) TransportMode.DIRECT_WEBRTC else TransportMode.STANDARD_TURN
+        applyProfile(TransportProfileResolver.resolve(mode))
     }
 
     /**
@@ -188,9 +200,9 @@ class TurnMuxEatScheduler(
             if (paths.size != target) {
                 val oldPaths = paths.associateBy { it.pathId }
                 val sample = oldPaths.values.firstOrNull()
-                val currentRate = sample?.policerRateBps ?: if (isDirectWebRtc) DIRECT_POLICER_RATE_BPS else DEFAULT_POLICER_RATE_BPS
-                val currentBurst = sample?.let { min(it.tokensBytes, MAX_POLICER_BURST_BYTES) } ?: if (isDirectWebRtc) DIRECT_BURST_BYTES else MAX_POLICER_BURST_BYTES
-                val currentGamma = sample?.safetyGamma ?: DEFAULT_SAFETY_GAMMA
+                val currentRate = sample?.policerRateBps ?: currentProfile.channelRateBps
+                val currentBurst = sample?.let { min(it.tokensBytes, currentProfile.bucketCapacityBytes) } ?: currentProfile.bucketCapacityBytes
+                val currentGamma = sample?.safetyGamma ?: currentProfile.safetyGamma
                 paths = Array(target) { id ->
                     oldPaths[id] ?: RelayPathState(
                         pathId = id,
@@ -243,7 +255,7 @@ class TurnMuxEatScheduler(
         if (elapsedSec > 0.0) {
             path.lastTokenUpdateNs = nowNs
             val effectiveRateBps = path.safetyGamma * path.policerRateBps
-            val burstCap = if (isDirectWebRtc) DIRECT_BURST_BYTES else MAX_POLICER_BURST_BYTES
+            val burstCap = currentProfile.bucketCapacityBytes
             path.tokensBytes = min(burstCap, path.tokensBytes + elapsedSec * effectiveRateBps)
         }
     }
@@ -279,8 +291,8 @@ class TurnMuxEatScheduler(
             val sampleLossRate = lostPkts.toDouble() / max(1, totalPkts)
             path.lossRateEwma = 0.75 * path.lossRateEwma + 0.25 * sampleLossRate
 
-            val rateFloor = if (isDirectWebRtc) MIN_DIRECT_RATE_BPS else MIN_POLICER_RATE_BPS
-            val rateCeiling = if (isDirectWebRtc) DIRECT_POLICER_RATE_BPS else DEFAULT_POLICER_RATE_BPS
+            val rateFloor = currentProfile.rateFloorBps
+            val rateCeiling = currentProfile.rateCeilingBps
 
             // CASE A: Unqueued Packet Loss -> Policer Tail-Drop Detected (TURN policer only)!
             if (!isDirectWebRtc && sampleOwdUs > 0L && lostPkts > 0 && owdGradientUs < 3000L) {
@@ -302,7 +314,7 @@ class TurnMuxEatScheduler(
             // CASE C: Clean Delivery -> Probe toward ceiling and recover policerRateBps additively
             else {
                 path.caseCEvents++
-                val rateStep = if (isDirectWebRtc) 100_000.0 else 10_000.0
+                val rateStep = currentProfile.rateStepBps
                 if (deliveredBps > path.policerRateBps) {
                     path.policerRateBps = min(rateCeiling, 0.5 * path.policerRateBps + 0.5 * deliveredBps)
                 } else if (path.policerRateBps < rateCeiling) {
@@ -451,7 +463,7 @@ class TurnMuxEatScheduler(
 
             val start = eatCursor.coerceIn(0, count - 1)
 
-            val applyTrackSteering = isDirectWebRtc && count >= 4
+            val applyTrackSteering = currentProfile.applyTrackSteering && count >= 4
             if (applyTrackSteering) {
                 // Tier 1: Round-robin across preferred pool channels with positive token budget covering packet
                 for (offset in 0 until count) {
@@ -716,7 +728,7 @@ class TurnMuxEatScheduler(
                 )
             }
 
-            val useClusters = !isDirectWebRtc && paths.size >= 16
+            val useClusters = currentProfile.useClusters && paths.size >= 16
             val targetCluster = if (!useClusters) {
                 null
             } else if (flow.assignedCluster != -1) {
@@ -761,7 +773,7 @@ class TurnMuxEatScheduler(
             // A flow sends up to effectiveBurstLimit (32 KB for Direct WebRTC, 16 KB for TURN)
             // on the current path while tokens remain above the deficit floor (-4500.0), then waterfalls to the next best path.
             // Keeping all packets within a flowlet on the same path eliminates packet reordering and TCP DupACKs.
-            val flowletQuantum = if (isDirectWebRtc) DIRECT_FLOWLET_BURST_BYTES else FLOWLET_BURST_BYTES
+            val flowletQuantum = currentProfile.flowletQuantumBytes
             val pinnedTokensCover = currentAssignedPath != null &&
                 currentAssignedPath.tokensBytes >= pktLenBytes + TOKEN_CUSHION_BYTES
             val isPinnedAudioRateLimited = isDirectWebRtc && currentAssignedPath != null &&
@@ -857,7 +869,7 @@ class TurnMuxEatScheduler(
         if (isDirectWebRtc && !MediaTrackProfile.forPortIndex(path.pathId).isVideoVp8) {
             path.lastAudioDispatchNs = nowNs
         }
-        val minDeficit = if (isDirectWebRtc) -262144.0 else -4500.0
+        val minDeficit = currentProfile.deficitFloorBytes
         val deficitBefore = path.tokensBytes - pktLenBytes
         if (deficitBefore < minDeficit) {
             path.deficitFloorHits++
@@ -870,7 +882,7 @@ class TurnMuxEatScheduler(
         val seq = path.nextPathSeq
         path.nextPathSeq++
 
-        val wireOverhead = if (isDirectWebRtc) 48 else TURN_WIRE_OVERHEAD
+        val wireOverhead = currentProfile.wireOverheadBytes
         val wireLen = pktLenBytes + wireOverhead
         val effectiveChanRate = max(50_000.0, path.safetyGamma * path.policerRateBps)
         val chanSerializationNs = ((wireLen.toDouble() * 1_000_000_000.0) / effectiveChanRate).toLong()

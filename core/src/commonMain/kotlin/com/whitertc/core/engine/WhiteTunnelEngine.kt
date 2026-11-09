@@ -41,6 +41,9 @@ import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.reliability.PerFlowSequencer
 import com.whitertc.core.reliability.TarotFecController
 import com.whitertc.core.reliability.TarotFecMode
+import com.whitertc.core.reliability.TransportMode
+import com.whitertc.core.reliability.TransportProfileConfig
+import com.whitertc.core.reliability.TransportProfileResolver
 import com.whitertc.core.reliability.TurnMuxEatScheduler
 import com.whitertc.core.time.monotonicNanos
 import com.whitertc.core.time.parkNanos
@@ -222,13 +225,16 @@ class WhiteTunnelEngine(
 
         _status.value = TunnelStatus.Connecting("Establishing network channels...")
         val provider = RelayProviderRegistry.get(config.providerType) ?: RelayProviderRegistry.findProvider(config.signalingSource)
-        if (isDirectWebRtc) {
-            eatScheduler.applyPacingProfile(RelayPacingProfile.Direct)
-        } else if (provider != null && provider.pacingProfile.channelRateBps < RelayPacingProfile.DIRECT_POLICER_RATE_BPS) {
-            eatScheduler.applyPacingProfile(provider.pacingProfile)
-        } else {
-            eatScheduler.applyPacingProfile(RelayPacingProfile.StandardTurn)
+        val transportMode = when {
+            isDirectWebRtc -> TransportMode.DIRECT_WEBRTC
+            config.providerType == WhiteRtcConfig.PROVIDER_VK_CALLS -> TransportMode.VK_CALLS_RELAY
+            provider != null && provider.pacingProfile.channelRateBps < RelayPacingProfile.DIRECT_POLICER_RATE_BPS -> TransportMode.VK_CALLS_RELAY
+            else -> TransportMode.STANDARD_TURN
         }
+        val profile = TransportProfileResolver.resolve(transportMode)
+        eatScheduler.applyProfile(profile)
+        fecController.setMode(profile.defaultFecMode)
+        fecController.autoAdapt = profile.autoAdaptFec
 
         val connected = establishChannels()
         if (!connected || activeChannels.isEmpty()) {
@@ -344,28 +350,37 @@ class WhiteTunnelEngine(
     }
 
     suspend fun reconnect(): Boolean {
-        progressiveExpansionJob?.cancel()
-        val success = establishChannels()
-        if (success && activeChannels.isNotEmpty()) {
-            val tunReady = tunDevice?.onUnderlayReady() ?: true
-            if (!tunReady) {
-                return false
-            }
-            lastInboundPacketTimeMs.store(Clock.System.now().toEpochMilliseconds())
-            consecutiveWriteFailures.store(0)
-            val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
-            val targetCount = config.targetChannelCount(currentUsedDirect)
-            val reconnectedStats = TunnelStats(
-                pingMs = lastPingMs.load(),
-                activeChannels = activeChannels.size,
-                totalChannels = targetCount,
-                channels = buildChannelTelemetryList(targetCount, ports)
-            )
-            _stats.value = reconnectedStats
-            _status.value = TunnelStatus.Connected(reconnectedStats)
-            startProgressiveExpansion()
+        if (!isRunning.load()) return false
+        if (!isReconnecting.compareAndSet(false, true)) {
+            WhiteLogger.w("WhiteTunnelEngine") { "reconnect() skipped: already reconnecting" }
+            return false
         }
-        return success
+        try {
+            progressiveExpansionJob?.cancel()
+            val success = establishChannels()
+            if (success && activeChannels.isNotEmpty()) {
+                val tunReady = tunDevice?.onUnderlayReady() ?: true
+                if (!tunReady) {
+                    return false
+                }
+                lastInboundPacketTimeMs.store(Clock.System.now().toEpochMilliseconds())
+                consecutiveWriteFailures.store(0)
+                val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
+                val targetCount = config.targetChannelCount(currentUsedDirect)
+                val reconnectedStats = TunnelStats(
+                    pingMs = lastPingMs.load(),
+                    activeChannels = activeChannels.size,
+                    totalChannels = targetCount,
+                    channels = buildChannelTelemetryList(targetCount, ports)
+                )
+                _stats.value = reconnectedStats
+                _status.value = TunnelStatus.Connected(reconnectedStats)
+                startProgressiveExpansion()
+            }
+            return success
+        } finally {
+            isReconnecting.store(false)
+        }
     }
 
     private class ChannelSetupResult(

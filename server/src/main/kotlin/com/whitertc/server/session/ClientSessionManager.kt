@@ -20,6 +20,9 @@ import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.reliability.PerFlowSequencer
 import com.whitertc.core.reliability.TarotFecController
 import com.whitertc.core.reliability.TarotFecMode
+import com.whitertc.core.reliability.TransportMode
+import com.whitertc.core.reliability.TransportProfileConfig
+import com.whitertc.core.reliability.TransportProfileResolver
 import com.whitertc.core.reliability.TurnMuxEatScheduler
 import org.slf4j.LoggerFactory
 
@@ -65,8 +68,49 @@ class ClientSession(
     val lastSeenNanos: Long
         get() = endpoints.maxOfOrNull { it.lastSeenNanos.get() } ?: 0L
 
+    @Volatile
+    var activeMode: TransportMode = TransportMode.STANDARD_TURN
+        private set
+
     val isDirectWebRtc: Boolean
-        get() = scheduler.isDirectWebRtc
+        get() = activeMode == TransportMode.DIRECT_WEBRTC
+
+    fun resolveActiveMode(): TransportMode {
+        val now = System.nanoTime()
+        val activeEps = endpoints.filter { (now - it.lastSeenNanos.get()) < 10_000_000_000L }
+        return when {
+            activeEps.any { it.isWebRtcMimic } -> TransportMode.DIRECT_WEBRTC
+            activeEps.any { it.hasChannelData } -> TransportMode.VK_CALLS_RELAY
+            endpoints.any { it.isWebRtcMimic } -> TransportMode.DIRECT_WEBRTC
+            endpoints.any { it.hasChannelData } -> TransportMode.VK_CALLS_RELAY
+            else -> TransportMode.STANDARD_TURN
+        }
+    }
+
+    fun applyProfile(profile: TransportProfileConfig) {
+        val oldMode = activeMode
+        activeMode = profile.mode
+        scheduler.applyProfile(profile)
+        fecController.setMode(profile.defaultFecMode)
+        fecController.autoAdapt = profile.autoAdaptFec
+        logger.info(
+            "[SESSION] Applied transport profile for client 0x{}: {} -> {} (rateBps={}, burst={}, fec={})",
+            Integer.toHexString(tunnelIp),
+            oldMode,
+            profile.mode,
+            profile.channelRateBps,
+            profile.bucketCapacityBytes,
+            profile.defaultFecMode
+        )
+    }
+
+    fun checkAndSyncTransportProfile() {
+        val targetMode = resolveActiveMode()
+        if (targetMode != activeMode) {
+            val profile = TransportProfileResolver.resolve(targetMode)
+            applyProfile(profile)
+        }
+    }
 
     fun registerOrUpdateEndpoint(
         ctx: ChannelHandlerContext,
@@ -74,7 +118,7 @@ class ClientSession(
         hasChannelData: Boolean = false,
         isWebRtcMimic: Boolean = false
     ) {
-        val staleTimeoutNanos = if (configuredPorts.size > 1) 30_000_000_000L else 5_000_000_000L
+        val staleTimeoutNanos = scheduler.currentProfile.staleTimeoutNanos
         cleanupStaleEndpoints(staleTimeoutNanos)
         val existing = endpoints.firstOrNull {
             it.address == address
@@ -131,6 +175,7 @@ class ClientSession(
                 endpoints.size
             )
         }
+        checkAndSyncTransportProfile()
     }
 
     fun schedulePacket(
@@ -140,6 +185,7 @@ class ClientSession(
     ): Pair<ClientEndpoint, TurnMuxEatScheduler.ScheduleDecision>? {
         val size = endpoints.size
         if (size == 0) return null
+        checkAndSyncTransportProfile()
         scheduler.updateChannelCount(size)
         val decision = scheduler.schedulePacket(buf, offset, pktLenBytes)
         val endpoint = if (configuredPorts.size > 1) {
@@ -193,6 +239,7 @@ class ClientSession(
             if (endpoints.isEmpty()) {
                 noiseSession.resetReplayWindow()
             }
+            checkAndSyncTransportProfile()
         }
     }
 }
