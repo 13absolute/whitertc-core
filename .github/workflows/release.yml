@@ -1,0 +1,68 @@
+name: Release WhiteRTC Server & Control Plane
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag name for release (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Release Server Stack
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Make scripts executable
+        run: |
+          chmod +x gradlew build_server_native.sh whitertc-admin
+
+      - name: Build Backend Fat JAR
+        run: |
+          ./gradlew :backend:buildFatJar --no-daemon
+
+      - name: Build Native Server (GraalVM in Oracle Linux 8 container)
+        run: |
+          ./build_server_native.sh
+
+      - name: Prepare Release Assets
+        run: |
+          mkdir -p release-assets
+          cp server/build/native/nativeCompile/whitertc-server release-assets/whitertc-server
+          cp backend/build/libs/backend-all.jar release-assets/backend.jar
+          cp whitertc-admin release-assets/whitertc-admin
+          cd release-assets
+          sha256sum whitertc-server backend.jar whitertc-admin > sha256sums.txt
+          ls -la
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          name: "WhiteRTC Core Release ${{ github.event.inputs.tag_name || github.ref_name }}"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            release-assets/whitertc-server
+            release-assets/backend.jar
+            release-assets/whitertc-admin
+            release-assets/sha256sums.txt

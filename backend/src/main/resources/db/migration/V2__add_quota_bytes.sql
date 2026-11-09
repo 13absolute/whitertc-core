@@ -1,0 +1,1 @@
+ALTER TABLE subscriptions ADD COLUMN quota_bytes BIGINT DEFAULT NULL;

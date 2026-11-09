@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+import sys
+import os
+import json
+import urllib.request
+import urllib.error
+import shutil
+import subprocess
+from datetime import datetime, timezone
+
+def get_rpc_url():
+    if "WHITE_ADMIN_URL" in os.environ:
+        return os.environ["WHITE_ADMIN_URL"]
+    port = "8085"
+    for cfg in ["/opt/whitertc/config.env", "/opt/white-proxy/config.env"]:
+        if os.path.exists(cfg):
+            try:
+                with open(cfg, "r") as f:
+                    for line in f:
+                        if line.startswith("BACKEND_PORT="):
+                            port = line.split("=", 1)[1].strip()
+                            break
+            except Exception:
+                pass
+            break
+    return f"http://127.0.0.1:{port}/api/rpc"
+
+DEFAULT_RPC_URL = get_rpc_url()
+
+# ANSI Colors
+CLR_RESET = "\033[0m"
+CLR_BOLD = "\033[1m"
+CLR_RED = "\033[31m"
+CLR_GREEN = "\033[32m"
+CLR_YELLOW = "\033[33m"
+CLR_BLUE = "\033[34m"
+CLR_MAGENTA = "\033[35m"
+CLR_CYAN = "\033[36m"
+CLR_GRAY = "\033[90m"
+
+def send_rpc(payload):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        DEFAULT_RPC_URL,
+        data=data,
+        headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body)
+    except urllib.error.URLError as e:
+        print(f"{CLR_RED}Ошибка подключения к бэкенду ({DEFAULT_RPC_URL}): {e}{CLR_RESET}")
+        print(f"{CLR_GRAY}Убедитесь, что сервер White Proxy (:backend) запущен.{CLR_RESET}")
+        sys.exit(1)
+    except Exception as e:
+        print(f"{CLR_RED}Ошибка выполнения запроса: {e}{CLR_RESET}")
+        sys.exit(1)
+
+def format_bytes(bytes_count):
+    if bytes_count < 1024:
+        return f"{bytes_count} B"
+    kb = bytes_count / 1024.0
+    if kb < 1024:
+        return f"{kb:.1f} KB"
+    mb = kb / 1024.0
+    if mb < 1024:
+        return f"{mb:.1f} MB"
+    gb = mb / 1024.0
+    return f"{gb:.2f} GB"
+
+def format_timestamp(timestamp_ms):
+    try:
+        dt = datetime.fromtimestamp(timestamp_ms / 1000.0)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "-"
+
+def format_uptime(seconds):
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+    if days > 0:
+        return f"{days} дн. {hours} ч. {minutes} мин."
+    elif hours > 0:
+        return f"{hours} ч. {minutes} мин."
+    else:
+        return f"{minutes} мин."
+
+def print_qr(text):
+    if shutil.which("qrencode"):
+        print(f"\n{CLR_BOLD}QR-код для быстрого сканирования в приложении White Proxy:{CLR_RESET}")
+        try:
+            subprocess.run(["qrencode", "-t", "ANSI256", "-o", "-", text])
+        except Exception:
+            pass
+    else:
+        print(f"\n{CLR_GRAY}💡 Подсказка: установите 'qrencode' (sudo apt install qrencode), чтобы QR-код рисовался прямо в терминале.{CLR_RESET}")
+
+def cmd_add(args):
+    if not args:
+        name = input(f"{CLR_BOLD}Введите имя клиента: {CLR_RESET}").strip()
+        if not name:
+            print("Имя не может быть пустым.")
+            return
+        days_str = input(f"{CLR_BOLD}Срок действия в днях [30]: {CLR_RESET}").strip()
+        days = int(days_str) if days_str.isdigit() else 30
+        quota_str = input(f"{CLR_BOLD}Квота трафика в ГБ (0 или Enter для безлимита): {CLR_RESET}").strip()
+        quota_gb = int(quota_str) if quota_str.isdigit() and int(quota_str) > 0 else None
+    else:
+        name = args[0]
+        days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 30
+        quota_gb = int(args[2]) if len(args) > 2 and args[2].isdigit() and int(args[2]) > 0 else None
+
+    quota_msg = f", квота: {quota_gb} GB" if quota_gb else ""
+    print(f"{CLR_CYAN}Создание клиента '{name}' на {days} дн{quota_msg}...{CLR_RESET}")
+    payload = {"type": "create_user", "name": name, "days": days}
+    if quota_gb:
+        payload["quotaGb"] = quota_gb
+    res = send_rpc(payload)
+
+    if res.get("type") == "user_created":
+        user = res["user"]
+        link = res["whiteLink"]
+        exp = format_timestamp(user.get("expiresAtMs", 0))
+        quota_bytes = user.get("quotaBytes")
+        q_str = f" / {format_bytes(quota_bytes)}" if quota_bytes else " (безлимит)"
+
+        print(f"\n{CLR_GREEN}{CLR_BOLD}================================================================================{CLR_RESET}")
+        print(f"{CLR_GREEN}{CLR_BOLD}  КЛИЕНТ УСПЕШНО СОЗДАН{CLR_RESET}")
+        print(f"{CLR_GREEN}{CLR_BOLD}================================================================================{CLR_RESET}")
+        print(f" ID:           {CLR_BOLD}#{user.get('id')}{CLR_RESET}")
+        print(f" Имя:          {CLR_CYAN}{user.get('name')}{CLR_RESET}")
+        print(f" Tunnel IP:    {CLR_YELLOW}{user.get('tunnelIp')}{CLR_RESET}")
+        print(f" Статус:       {CLR_GREEN}{user.get('status')}{CLR_RESET}")
+        print(f" Квота:        {CLR_YELLOW}{q_str.strip()}{CLR_RESET}")
+        print(f" Истекает:     {exp}")
+        sub_url = user.get("subscriptionUrl")
+        if sub_url:
+            print(f" Подписка:     {CLR_CYAN}{sub_url}{CLR_RESET}")
+        print(f"--------------------------------------------------------------------------------")
+        print(f"{CLR_BOLD}ССЫЛКА ДЛЯ ПОДКЛЮЧЕНИЯ (скопируйте в приложение White Proxy):{CLR_RESET}")
+        print(f"{CLR_MAGENTA}{link}{CLR_RESET}")
+        print(f"{CLR_GREEN}{CLR_BOLD}================================================================================{CLR_RESET}")
+        print_qr(link)
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка сервера: {res.get('message')}{CLR_RESET}")
+    else:
+        print(f"{CLR_YELLOW}Ответ: {res}{CLR_RESET}")
+
+def cmd_list(args=None):
+    res = send_rpc({"type": "list_users"})
+    if res.get("type") == "user_list":
+        users = res.get("users", [])
+        if not users:
+            print(f"{CLR_YELLOW}Список клиентов пуст. Добавьте первого клиента: white-admin add <имя>{CLR_RESET}")
+            return
+
+        print(f"\n{CLR_BOLD}{'ID':<5} | {'ИМЯ':<16} | {'TUNNEL IP':<15} | {'ДЕВАЙСЫ':<8} | {'СТАТУС':<10} | {'ТРАФИК/КВОТА':<18} | {'ИСТЕКАЕТ':<16}{CLR_RESET}")
+        print("-" * 100)
+
+        for u in users:
+            uid = u.get("id", 0)
+            name = u.get("name", "")[:16]
+            tip = u.get("tunnelIp", "")
+            devs = u.get("devicesCount", 1)
+            status = u.get("status", "")
+            quota_bytes = u.get("quotaBytes")
+            q_str = f"/{format_bytes(quota_bytes)}" if quota_bytes else ""
+            used = f"{format_bytes(u.get('usedBytes', 0))}{q_str}"
+            exp = format_timestamp(u.get("expiresAtMs", 0))
+
+            if status == "ACTIVE":
+                status_colored = f"{CLR_GREEN}[ACTIVE]{CLR_RESET}"
+            elif status == "FROZEN":
+                status_colored = f"{CLR_YELLOW}[FROZEN]{CLR_RESET}"
+            else:
+                status_colored = f"{CLR_RED}[EXPIRED]{CLR_RESET}"
+
+            print(f"{uid:<5} | {name:<16} | {tip:<15} | {devs:<8} | {status_colored:<19} | {used:<18} | {exp:<16}")
+
+        print("-" * 100)
+        active_count = sum(1 for u in users if u.get("status") == "ACTIVE")
+        print(f"{CLR_BOLD}Всего клиентов:{CLR_RESET} {len(users)} (активных: {CLR_GREEN}{active_count}{CLR_RESET})\n")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+
+def cmd_freeze(args):
+    if not args:
+        uid_str = input(f"{CLR_BOLD}Введите ID пользователя для заморозки: {CLR_RESET}").strip()
+    else:
+        uid_str = args[0]
+    if not uid_str.isdigit():
+        print(f"{CLR_RED}Некорректный ID.{CLR_RESET}")
+        return
+    uid = int(uid_str)
+    res = send_rpc({"type": "freeze_user", "userId": uid})
+    if res.get("type") == "status_changed":
+        print(f"{CLR_YELLOW}Клиент #{uid} заморожен. Ключ немедленно отозван из ОЗУ ядра.{CLR_RESET}")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+
+def cmd_unfreeze(args):
+    if not args:
+        uid_str = input(f"{CLR_BOLD}Введите ID пользователя для разморозки: {CLR_RESET}").strip()
+    else:
+        uid_str = args[0]
+    if not uid_str.isdigit():
+        print(f"{CLR_RED}Некорректный ID.{CLR_RESET}")
+        return
+    uid = int(uid_str)
+    res = send_rpc({"type": "unfreeze_user", "userId": uid})
+    if res.get("type") == "status_changed":
+        print(f"{CLR_GREEN}Клиент #{uid} разморожен. Ключ загружен в ОЗУ ядра, доступ восстановлен.{CLR_RESET}")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+
+def cmd_delete(args):
+    if not args:
+        uid_str = input(f"{CLR_BOLD}Введите ID пользователя для удаления: {CLR_RESET}").strip()
+    else:
+        uid_str = args[0]
+    if not uid_str.isdigit():
+        print(f"{CLR_RED}Некорректный ID.{CLR_RESET}")
+        return
+    uid = int(uid_str)
+    res = send_rpc({"type": "delete_user", "userId": uid})
+    if res.get("type") == "deleted":
+        print(f"{CLR_RED}Клиент #{uid} безвозвратно удален из базы данных и ядра.{CLR_RESET}")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+
+def cmd_info(args=None):
+    res = send_rpc({"type": "get_server_info"})
+    if res.get("type") == "server_info":
+        print(f"\n{CLR_BOLD}=== СТАТУС НОДЫ WHITE PROXY ==={CLR_RESET}")
+        print(f" Публичный хост:    {CLR_CYAN}{res.get('serverHost')}{CLR_RESET}")
+        print(f" Всего клиентов:    {res.get('totalUsers')}")
+        print(f" Активных сессий:   {CLR_GREEN}{res.get('activeUsers')}{CLR_RESET}")
+        core_ok = res.get("coreConnected", False)
+        core_status = f"{CLR_GREEN}ПОДКЛЮЧЕНО (OK){CLR_RESET}" if core_ok else f"{CLR_RED}НЕДОСТУПНО{CLR_RESET}"
+        print(f" Связь с ядром:     {core_status}")
+
+        cpu = res.get("cpuUsagePercent", 0.0)
+        ram_used = res.get("ramUsedBytes", 0)
+        ram_total = res.get("ramTotalBytes", 0)
+        ram_pct = round((ram_used / ram_total) * 100, 1) if ram_total > 0 else 0.0
+
+        disk_used = res.get("diskUsedBytes", 0)
+        disk_total = res.get("diskTotalBytes", 0)
+        disk_pct = round((disk_used / disk_total) * 100, 1) if disk_total > 0 else 0.0
+
+        uptime_s = res.get("uptimeSeconds", 0)
+
+        print(f"{CLR_GRAY}---------------------------------{CLR_RESET}")
+        print(f" Нагрузка CPU:      {CLR_YELLOW}{cpu}%{CLR_RESET}")
+        print(f" Память RAM:        {format_bytes(ram_used)} / {format_bytes(ram_total)} ({CLR_CYAN}{ram_pct}%{CLR_RESET})")
+        print(f" Диск SSD:          {format_bytes(disk_used)} / {format_bytes(disk_total)} ({CLR_CYAN}{disk_pct}%{CLR_RESET})")
+        print(f" Аптайм ноды:       {CLR_GREEN}{format_uptime(uptime_s)}{CLR_RESET}\n")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+
+def cmd_backup(args=None):
+    custom_dir = args[0] if args and len(args) > 0 else None
+    payload = {"type": "create_backup"}
+    if custom_dir:
+        payload["destinationDir"] = custom_dir
+    print(f"{CLR_CYAN}Создание моментального снимка базы данных (VACUUM INTO)...{CLR_RESET}")
+    res = send_rpc(payload)
+    if res.get("type") == "backup_created":
+        fpath = res.get("filePath", "")
+        size = format_bytes(res.get("sizeBytes", 0))
+        print(f"\n{CLR_GREEN}{CLR_BOLD}================================================================================{CLR_RESET}")
+        print(f"{CLR_GREEN}{CLR_BOLD}  РЕЗЕРВНАЯ КОПИЯ УСПЕШНО СОЗДАНА{CLR_RESET}")
+        print(f"{CLR_GREEN}{CLR_BOLD}================================================================================{CLR_RESET}")
+        print(f" Файл:   {CLR_CYAN}{fpath}{CLR_RESET}")
+        print(f" Размер: {CLR_YELLOW}{size}{CLR_RESET}")
+        print(f"{CLR_GREEN}{CLR_BOLD}================================================================================{CLR_RESET}\n")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка создания бэкапа: {res.get('message')}{CLR_RESET}")
+    else:
+        print(f"{CLR_YELLOW}Ответ: {res}{CLR_RESET}")
+
+def cmd_online(args=None):
+    res = send_rpc({"type": "get_online_sessions"})
+    if res.get("type") == "online_sessions":
+        sessions = res.get("sessions", [])
+        if not sessions:
+            print(f"{CLR_YELLOW}Активных клиентов в сети нет.{CLR_RESET}")
+            return
+
+        print(f"\n{CLR_BOLD}=== КЛИЕНТЫ В СЕТИ ({len(sessions)}) ==={CLR_RESET}")
+        print(f"{CLR_BOLD}{'ИМЯ':<14} | {'TUNNEL IP':<12} | {'REAL ENDPOINT':<22} | {'РЕЖИМ':<16} | {'АКТИВНОСТЬ':<12} | {'ТРАФИК СЕССИИ':<18}{CLR_RESET}")
+        print("-" * 104)
+
+        for s in sessions:
+            name = s.get("userName", "Unknown")[:14]
+            tip = s.get("tunnelIp", "")
+            real = s.get("realAddress", "")[:22]
+            mimic = s.get("isWebRtcMimic", False)
+            chans = s.get("activeChannelsCount", 0)
+            mode_str = f"WebRTC ({chans}ch)" if mimic else "Datagram"
+            ago = s.get("lastSeenAgoSeconds", 0)
+            ago_str = "только что" if ago <= 5 else f"{ago}s назад"
+            bin_fmt = format_bytes(s.get("bytesIn", 0))
+            bout_fmt = format_bytes(s.get("bytesOut", 0))
+            traffic_str = f"↓{bin_fmt} ↑{bout_fmt}"
+
+            print(f"{CLR_CYAN}{name:<14}{CLR_RESET} | {CLR_YELLOW}{tip:<12}{CLR_RESET} | {real:<22} | {CLR_MAGENTA}{mode_str:<16}{CLR_RESET} | {CLR_GREEN}{ago_str:<12}{CLR_RESET} | {traffic_str:<18}")
+
+        print("-" * 104)
+        print(f"Всего онлайн: {CLR_GREEN}{len(sessions)}{CLR_RESET}\n")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+    else:
+        print(f"{CLR_YELLOW}Ответ: {res}{CLR_RESET}")
+
+def cmd_quota(args):
+    if not args:
+        uid_str = input(f"{CLR_BOLD}Введите ID пользователя: {CLR_RESET}").strip()
+        gb_str = input(f"{CLR_BOLD}Квота трафика в ГБ (0 = безлимит): {CLR_RESET}").strip()
+    else:
+        uid_str = args[0]
+        gb_str = args[1] if len(args) > 1 else "0"
+
+    if not uid_str.isdigit():
+        print(f"{CLR_RED}Некорректный ID.{CLR_RESET}")
+        return
+    uid = int(uid_str)
+    gb = int(gb_str) if gb_str.isdigit() else 0
+    quota_gb = gb if gb > 0 else None
+
+    print(f"{CLR_CYAN}Установка лимита трафика для клиента #{uid}: {f'{gb} GB' if quota_gb else 'Безлимит'}...{CLR_RESET}")
+    res = send_rpc({"type": "set_quota", "userId": uid, "quotaGb": quota_gb})
+    if res.get("type") == "quota_set":
+        q_bytes = res.get("quotaBytes")
+        q_str = format_bytes(q_bytes) if q_bytes else "Безлимит"
+        print(f"{CLR_GREEN}Квота для клиента #{uid} успешно установлена: {q_str}{CLR_RESET}")
+    elif res.get("type") == "error":
+        print(f"{CLR_RED}Ошибка: {res.get('message')}{CLR_RESET}")
+    else:
+        print(f"{CLR_YELLOW}Ответ: {res}{CLR_RESET}")
+
+def cmd_update(args=None):
+    tag = args[0] if args and len(args) > 0 else "latest"
+    print(f"{CLR_CYAN}Обновление WhiteRTC до версии '{tag}'...{CLR_RESET}")
+    cmd = f"curl -sSL https://raw.githubusercontent.com/13absolute/whitertc-core/main/install.sh | sudo bash -s -- --non-interactive --tag={tag}"
+    res = subprocess.run(cmd, shell=True)
+    if res.returncode == 0:
+        print(f"\n{CLR_GREEN}{CLR_BOLD}Обновление успешно завершено!{CLR_RESET}\n")
+    else:
+        print(f"\n{CLR_RED}Ошибка при обновлении (код {res.returncode}).{CLR_RESET}\n")
+
+def interactive_menu():
+    while True:
+        print(f"\n{CLR_BOLD}===================================================={CLR_RESET}")
+        print(f"{CLR_BOLD}        WHITERTC // CONTROL PLANE ADMIN             {CLR_RESET}")
+        print(f"{CLR_BOLD}===================================================={CLR_RESET}")
+        print(f" [1]  {CLR_CYAN}Список клиентов{CLR_RESET}")
+        print(f" [2]  {CLR_GREEN}Добавить клиента{CLR_RESET} (сгенерировать white://)")
+        print(f" [3]  {CLR_YELLOW}Заморозить клиента{CLR_RESET} (отзыв ключа из ядра)")
+        print(f" [4]  {CLR_BLUE}Разморозить клиента{CLR_RESET} (активация ключа)")
+        print(f" [5]  {CLR_RED}Удалить клиента{CLR_RESET}")
+        print(f" [6]  Статус сервера и ядра")
+        print(f" [7]  {CLR_MAGENTA}Создать бэкап базы данных{CLR_RESET} (VACUUM INTO)")
+        print(f" [8]  {CLR_GREEN}Кто сейчас в сети{CLR_RESET} (онлайн-сессии)")
+        print(f" [9]  {CLR_YELLOW}Установить квоту трафика{CLR_RESET} (ГБ)")
+        print(f" [10] {CLR_CYAN}Обновить WhiteRTC до последней версии{CLR_RESET}")
+        print(f" [0]  Выход")
+        print(f"====================================================")
+
+        choice = input(f"{CLR_BOLD}Выберите действие [0-10]: {CLR_RESET}").strip()
+        if choice == "1":
+            cmd_list()
+        elif choice == "2":
+            cmd_add([])
+        elif choice == "3":
+            cmd_freeze([])
+        elif choice == "4":
+            cmd_unfreeze([])
+        elif choice == "5":
+            cmd_delete([])
+        elif choice == "6":
+            cmd_info()
+        elif choice == "7":
+            cmd_backup([])
+        elif choice == "8":
+            cmd_online()
+        elif choice == "9":
+            cmd_quota([])
+        elif choice == "10":
+            cmd_update([])
+        elif choice in ("0", "q", "exit"):
+            print("Выход.")
+            break
+        else:
+            print(f"{CLR_RED}Неверный ввод.{CLR_RESET}")
+
+def print_help():
+    print(f"""
+{CLR_BOLD}Утилита управления WhiteRTC Control Plane{CLR_RESET}
+
+Использование:
+  whitertc-admin                     Интерактивное меню
+  whitertc-admin add <имя> [дни=30]  Создать клиента и сгенерировать white://
+  whitertc-admin list                Вывести список клиентов
+  whitertc-admin online              Список активных клиентов в сети
+  whitertc-admin quota <id> [ГБ=0]   Установить квоту трафика (0 = безлимит)
+  whitertc-admin freeze <id>         Заморозить клиента (отозвать сессию)
+  whitertc-admin unfreeze <id>       Разморозить клиента
+  whitertc-admin delete <id>         Удалить клиента
+  whitertc-admin info                Статус ноды и ядра
+  whitertc-admin backup [каталог]    Создать моментальный снимок базы (VACUUM INTO)
+  whitertc-admin update [тег=latest] Обновить WhiteRTC до последней версии
+  whitertc-admin qr "<white://...>"  Вывести QR-код для ссылки
+
+Переменные окружения:
+  WHITE_ADMIN_URL                    URL RPC бэкенда (по умолчанию: http://127.0.0.1:8085/api/rpc)
+""")
+
+def main():
+    if len(sys.argv) < 2:
+        interactive_menu()
+        return
+
+    cmd = sys.argv[1].lower()
+    args = sys.argv[2:]
+
+    if cmd in ("add", "create"):
+        cmd_add(args)
+    elif cmd in ("list", "ls"):
+        cmd_list(args)
+    elif cmd == "freeze":
+        cmd_freeze(args)
+    elif cmd == "unfreeze":
+        cmd_unfreeze(args)
+    elif cmd in ("delete", "del", "rm"):
+        cmd_delete(args)
+    elif cmd in ("info", "status"):
+        cmd_info(args)
+    elif cmd == "backup":
+        cmd_backup(args)
+    elif cmd in ("online", "live"):
+        cmd_online(args)
+    elif cmd in ("quota", "limit"):
+        cmd_quota(args)
+    elif cmd in ("update", "upgrade"):
+        cmd_update(args)
+    elif cmd == "qr":
+        if args:
+            print_qr(args[0])
+        else:
+            print("Укажите ссылку: whitertc-admin qr \"white://...\"")
+    elif cmd in ("help", "-h", "--help"):
+        print_help()
+    else:
+        print(f"{CLR_RED}Неизвестная команда: {cmd}{CLR_RESET}")
+        print_help()
+
+
+if __name__ == "__main__":
+    main()

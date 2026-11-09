@@ -1,0 +1,157 @@
+package com.whitertc
+
+import java.io.File
+import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.Application
+import io.ktor.server.application.call
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.netty.Netty
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import com.whitertc.core.rpc.CoreRpcRequest
+import com.whitertc.core.rpc.CoreRpcResponse
+import com.whitertc.server.config.ServerConfig
+import com.whitertc.server.net.TurnEpollServer
+import com.whitertc.server.router.TurnDataplaneRouter
+import com.whitertc.server.session.ClientSessionManager
+import com.whitertc.server.tun.LinuxNetworkSetup
+import com.whitertc.server.tun.LinuxTunDevice
+import com.whitertc.server.tun.TunDevice
+import com.whitertc.server.tun.VirtualLoopbackTun
+import org.slf4j.LoggerFactory
+
+private val logger = LoggerFactory.getLogger("WhiteRtcServer")
+
+fun main(args: Array<String>) {
+    if (args.contains("--init-config")) {
+        val targetPath = args.getOrNull(args.indexOf("--init-config") + 1) ?: "./config.json"
+        File(targetPath).writeText(ServerConfig.generateDefaultJson(), Charsets.UTF_8)
+        println("Generated default configuration template at $targetPath")
+        return
+    }
+
+    val config = ServerConfig.load(args)
+    logger.info("Starting WhiteRTC Server on ${config.listenPorts.size} ports: ${config.listenPorts.joinToString(", ")} (MTU: ${config.mtu}, HTTP port: ${config.httpPort})")
+    val secretBytes = config.sharedSecret.toByteArray(Charsets.UTF_8).copyOf(32)
+
+    val tunDevice: TunDevice = try {
+        val dev = LinuxTunDevice.open(config.tunInterface)
+        LinuxNetworkSetup.configureTunAndNat(
+            interfaceName = config.tunInterface,
+            serverIpWithCidr = "${config.serverTunIp}/24",
+            clientSubnet = config.clientTunSubnet,
+            mtu = config.mtu
+        )
+        dev
+    } catch (e: Exception) {
+        logger.warn("Could not open Linux /dev/net/tun (${e.message}). Falling back to VirtualLoopbackTun.")
+        VirtualLoopbackTun(config.tunInterface)
+    }
+
+    val sessionManager = ClientSessionManager(secretBytes, configuredPorts = config.listenPorts)
+    val router = TurnDataplaneRouter(config, tunDevice, sessionManager)
+    router.start()
+
+    val epollServer = TurnEpollServer(
+        listenPorts = config.listenPorts,
+        workerThreads = config.workerThreads
+    )
+    epollServer.start { ctx, msg ->
+        router.processInboundPacket(ctx, msg)
+    }
+
+    var ktorServer: io.ktor.server.engine.EmbeddedServer<*, *>? = null
+
+    Runtime.getRuntime().addShutdownHook(Thread {
+        logger.info("Shutting down WhiteRTC server...")
+        try { ktorServer?.stop(1000, 2000) } catch (_: Exception) {}
+        epollServer.close()
+        router.close()
+    })
+
+    try {
+        val server = embeddedServer(Netty, port = config.httpPort, host = config.httpHost) {
+            routing {
+                post("/core/rpc") {
+                    val adminSecretHeader = call.request.headers["X-Core-Secret"]
+                    if (adminSecretHeader != config.coreSecret && adminSecretHeader != config.stunSecret && adminSecretHeader != config.sharedSecret) {
+                        val err = CoreRpcResponse.Error("Unauthorized: invalid X-Core-Secret")
+                        call.respondText(Json.encodeToString<CoreRpcResponse>(err), ContentType.Application.Json, HttpStatusCode.Unauthorized)
+                        return@post
+                    }
+
+                    val bodyText = call.receiveText()
+                    val request = runCatching {
+                        Json.decodeFromString<CoreRpcRequest>(bodyText)
+                    }.getOrElse { e ->
+                        val err = CoreRpcResponse.Error("Malformed RPC request: ${e.message}")
+                        call.respondText(Json.encodeToString<CoreRpcResponse>(err), ContentType.Application.Json, HttpStatusCode.BadRequest)
+                        return@post
+                    }
+
+                    val response: CoreRpcResponse = when (request) {
+                        is CoreRpcRequest.UpsertKey -> {
+                            try {
+                                val ipInt = ClientSessionManager.ipToInt(request.tunnelIp)
+                                val secretBytes = if (request.secretHex.length == 64) {
+                                    hexToBytes(request.secretHex)
+                                } else {
+                                    request.secretHex.toByteArray(Charsets.UTF_8).copyOf(32)
+                                }
+                                sessionManager.upsertKey(ipInt, secretBytes)
+                                logger.info("[CORE-RPC] Upserted key for tunnel IP {}", request.tunnelIp)
+                                CoreRpcResponse.Ok
+                            } catch (e: Exception) {
+                                CoreRpcResponse.Error("Failed to upsert key: ${e.message}")
+                            }
+                        }
+                        is CoreRpcRequest.RevokeKey -> {
+                            try {
+                                val ipInt = ClientSessionManager.ipToInt(request.tunnelIp)
+                                sessionManager.revokeKey(ipInt)
+                                logger.info("[CORE-RPC] Revoked key for tunnel IP {}", request.tunnelIp)
+                                CoreRpcResponse.Ok
+                            } catch (e: Exception) {
+                                CoreRpcResponse.Error("Failed to revoke key: ${e.message}")
+                            }
+                        }
+                        is CoreRpcRequest.GetStats -> {
+                            CoreRpcResponse.Stats(sessionManager.getStats())
+                        }
+                        is CoreRpcRequest.GetInfo -> {
+                            CoreRpcResponse.ServerInfo(
+                                publicHost = config.publicHost,
+                                listenPorts = config.listenPorts,
+                                mtu = config.mtu,
+                                tunInterface = config.tunInterface
+                            )
+                        }
+                    }
+
+                    call.respondText(Json.encodeToString<CoreRpcResponse>(response), ContentType.Application.Json)
+                }
+            }
+        }.start(wait = false)
+        ktorServer = server
+        logger.info("Auxiliary HTTP server listening on port {}", config.httpPort)
+    } catch (e: Exception) {
+        logger.warn("Could not start auxiliary HTTP server on port {}: {}. VPN dataplane remains fully operational.", config.httpPort, e.message)
+    }
+
+    Thread.currentThread().join()
+}
+
+private fun hexToBytes(hex: String): ByteArray {
+    val clean = hex.trim()
+    val result = ByteArray(clean.length / 2)
+    for (i in result.indices) {
+        val index = i * 2
+        result[i] = clean.substring(index, index + 2).toInt(16).toByte()
+    }
+    return result
+}
