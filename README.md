@@ -103,3 +103,13 @@ kotlin {
 ```bash
 ./deploy_vps.sh <vps_ssh_alias>
 ```
+
+---
+
+## 📄 License & Terms of Use
+
+This project is licensed under the terms of the **[PolyForm Noncommercial License 1.0.0](LICENSE)**.
+
+> **Summary:**
+> You are free to inspect, study, test, modify, and build upon this software for **personal, research, and non-commercial purposes**.
+> Any commercial use, monetization, closed-source commercial redistribution, or using this software in commercial services is strictly prohibited without explicit commercial licensing from the author.
