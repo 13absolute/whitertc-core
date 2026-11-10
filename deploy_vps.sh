@@ -98,35 +98,94 @@ TG_ADMIN_ID="${2:-}"
 # Install necessary packages depending on distro
 if command -v apt-get &> /dev/null; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq && apt-get install -y -qq openjdk-21-jre-headless iptables iproute2 curl qrencode python3 > /dev/null 2>&1 || true
+    apt-get update -qq && apt-get install -y -qq openjdk-21-jre-headless iptables iproute2 curl qrencode python3 iptables-persistent netfilter-persistent ethtool > /dev/null 2>&1 || true
 elif command -v dnf &> /dev/null; then
-    dnf install -y -q java-21-openjdk-headless iptables iproute curl qrencode python3 > /dev/null 2>&1 || true
+    dnf install -y -q java-21-openjdk-headless iptables iproute curl qrencode python3 ethtool > /dev/null 2>&1 || true
 elif command -v yum &> /dev/null; then
-    yum install -y -q java-21-openjdk-headless iptables iproute curl qrencode python3 > /dev/null 2>&1 || true
+    yum install -y -q java-21-openjdk-headless iptables iproute curl qrencode python3 ethtool > /dev/null 2>&1 || true
 fi
 
-# Linux kernel tuning (IP Forwarding, BBR, UDP Buffers, Multipath TCP reordering)
+# Pre-load kernel modules and tune Conntrack hashsize
+mkdir -p /etc/modules-load.d /etc/modprobe.d
+cat << 'EOF' > /etc/modules-load.d/whitertc.conf
+tcp_bbr
+sch_fq
+nf_conntrack
+EOF
+echo "options nf_conntrack hashsize=262144" > /etc/modprobe.d/conntrack.conf
+modprobe tcp_bbr 2>/dev/null || true
+modprobe sch_fq 2>/dev/null || true
+modprobe nf_conntrack 2>/dev/null || true
+
+# Udev rule for automatic txqueuelen and loose rp_filter on dynamic tun interfaces
+mkdir -p /etc/udev/rules.d
+cat << 'EOF' > /etc/udev/rules.d/90-whitertc-tun.rules
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="tun*", ATTR{tx_queue_len}="4000", RUN+="/sbin/sysctl -w net.ipv4.conf.%k.rp_filter=2"
+EOF
+udevadm control --reload-rules 2>/dev/null && udevadm trigger 2>/dev/null || true
+
+# Linux kernel tuning (High-Throughput WebRTC UDP + Forwarding Overlay)
 cat << 'SYSCTL_EOF' > /etc/sysctl.d/99-whitertc.conf
+# 1. Routing & ICMP
 net.ipv4.ip_forward = 1
 net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.default.forwarding = 1
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+
+# 2. Reverse Path Filtering (Loose mode)
 net.ipv4.conf.all.rp_filter = 2
 net.ipv4.conf.default.rp_filter = 2
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
+
+# 3. Core buffers & NAPI queues
 net.core.rmem_max = 67108864
 net.core.wmem_max = 67108864
-net.core.rmem_default = 33554432
-net.core.wmem_default = 33554432
+net.core.rmem_default = 8388608
+net.core.wmem_default = 8388608
+net.core.netdev_max_backlog = 50000
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 4000
+net.core.somaxconn = 65535
+vm.min_free_kbytes = 65536
+
+# 4. UDP Memory & Buffers
+net.ipv4.udp_mem = 262144 524288 1048576
+net.ipv4.udp_rmem_min = 16384
+net.ipv4.udp_wmem_min = 16384
+
+# 5. TCP Tuning & Congestion Control
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_rmem = 4096 87380 67108864
+net.ipv4.tcp_wmem = 4096 65536 67108864
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_reordering = 12
+net.ipv4.tcp_max_reordering = 300
+net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_sack = 1
 net.ipv4.tcp_dsack = 1
-net.ipv4.tcp_early_retrans = 3
-net.ipv4.tcp_notsent_lowat = 16384
-net.core.netdev_max_backlog = 10000
-net.ipv4.tcp_reordering = 15
-net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+
+# 6. Conntrack & NAT Optimization
+net.netfilter.nf_conntrack_max = 1048576
+net.netfilter.nf_conntrack_udp_timeout = 10
+net.netfilter.nf_conntrack_udp_timeout_stream = 30
+net.netfilter.nf_conntrack_generic_timeout = 30
+net.netfilter.nf_conntrack_icmp_timeout = 10
+net.netfilter.nf_conntrack_tcp_timeout_established = 43200
+net.netfilter.nf_conntrack_tcp_timeout_close_wait = 15
+net.netfilter.nf_conntrack_tcp_timeout_fin_wait = 30
+net.netfilter.nf_conntrack_tcp_timeout_time_wait = 30
 SYSCTL_EOF
-sysctl -p /etc/sysctl.d/99-whitertc.conf > /dev/null 2>&1 || true
+sysctl --system > /dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-whitertc.conf > /dev/null 2>&1 || true
 
 # Detect main WAN network interface and public IP
 WAN_IFACE=$(ip -4 route show default 2>/dev/null | awk '{print $5}' | head -n1 || echo "eth0")
@@ -142,8 +201,18 @@ iptables -A FORWARD -s 10.8.0.0/24 -j ACCEPT
 iptables -C FORWARD -d 10.8.0.0/24 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
 iptables -A FORWARD -d 10.8.0.0/24 -m state --state RELATED,ESTABLISHED -j ACCEPT
 
-# Purge legacy TCPMSS clamp rules (csqttr compatibility: avoids artificial MSS choking)
-while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+# TCP MSS Clamping: Strict static clamp for MTU 1120 (1120 - 40 = 1080) to eliminate PMTUD Black Hole
+iptables -t mangle -C FORWARD -i tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1080 2>/dev/null || \
+iptables -t mangle -A FORWARD -i tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1080
+
+iptables -t mangle -C FORWARD -o tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1080 2>/dev/null || \
+iptables -t mangle -A FORWARD -o tun0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1080
+
+# Persist firewall rules across reboots
+if command -v netfilter-persistent &> /dev/null; then
+    netfilter-persistent save > /dev/null 2>&1 || true
+    systemctl enable netfilter-persistent > /dev/null 2>&1 || true
+fi
 
 # Open ports in firewalld (if active)
 if command -v firewall-cmd &> /dev/null && systemctl is-active --quiet firewalld; then

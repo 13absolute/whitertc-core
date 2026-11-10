@@ -24,6 +24,9 @@ object LinuxNetworkSetup {
             // Set txqueuelen to 4000 (matching client LinuxTunDevice) to prevent BDP tail-drops on 40+ Mbps bursts
             runCommand("ip", "link", "set", "dev", interfaceName, "txqueuelen", "4000")
 
+            // Disable segmentation offloads on tun interface (prevent superpackets > MTU reaching user-space without virtio_net_hdr)
+            runCommand("ethtool", "-K", interfaceName, "tso", "off", "gso", "off", "gro", "off")
+
             // Enable IPv4 forwarding in kernel
             val ipForwardFile = File("/proc/sys/net/ipv4/ip_forward")
             if (ipForwardFile.exists() && ipForwardFile.canWrite()) {
@@ -39,14 +42,19 @@ object LinuxNetworkSetup {
             }
 
             // Multipath TCP reordering tolerance (RFC 3517, prevents spurious fast retransmits)
-            runCommand("sysctl", "-w", "net.ipv4.tcp_reordering=15")
+            runCommand("sysctl", "-w", "net.ipv4.tcp_reordering=12")
 
             // Idempotent NAT MASQUERADE and FORWARD rules (check -C before -A to prevent duplicate rules)
             ensureIptablesRule("nat", "POSTROUTING", "-s", clientSubnet, "-j", "MASQUERADE")
             ensureIptablesRule(null, "FORWARD", "-s", clientSubnet, "-j", "ACCEPT")
             ensureIptablesRule(null, "FORWARD", "-d", clientSubnet, "-m", "state", "--state", "RELATED,ESTABLISHED", "-j", "ACCEPT")
 
-            logger.info("Linux network configuration applied successfully for $interfaceName ($serverIpWithCidr, mtu $mtu, txqueuelen 4000)")
+            // TCP MSS Clamping: Strict static clamp (MTU - 40 for IPv4) in both directions to eliminate PMTUD Black Hole
+            val tcpMss = (mtu - 40).coerceAtLeast(536).toString()
+            ensureIptablesRule("mangle", "FORWARD", "-i", interfaceName, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", tcpMss)
+            ensureIptablesRule("mangle", "FORWARD", "-o", interfaceName, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", tcpMss)
+
+            logger.info("Linux network configuration applied successfully for $interfaceName ($serverIpWithCidr, mtu $mtu, txqueuelen 4000, mss $tcpMss)")
             true
         } catch (e: Exception) {
             logger.warn("Failed to apply Linux network setup (requires root / sudo / CAP_NET_ADMIN): ${e.message}")
