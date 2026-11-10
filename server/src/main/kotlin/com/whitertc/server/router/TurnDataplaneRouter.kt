@@ -3,6 +3,8 @@ package com.whitertc.server.router
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.socket.DatagramPacket
+import java.io.File
+import java.io.FileOutputStream
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.util.Collections
@@ -10,6 +12,8 @@ import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.LockSupport
+import kotlin.time.Clock
+import kotlin.time.Instant
 import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.buffer.asBufferView
 import com.whitertc.core.crypto.NoiseTunnelSession
@@ -66,6 +70,45 @@ class TurnDataplaneRouter(
     @Volatile private var diagNextLogNanos = 0L
     @Volatile private var diagPrevBytesOut = 0L
 
+    private val devLogFile by lazy {
+        if (config.devMode) {
+            val file = File(config.devLogPath)
+            file.parentFile?.mkdirs()
+            file
+        } else null
+    }
+    private val devLogLock = Any()
+    private var devLogWriteCounter = 0
+
+    fun writeDevLog(tag: String, msg: String) {
+        if (!config.devMode) return
+        val file = devLogFile ?: return
+        val timestamp = Clock.System.now().toString()
+        val line = "[$timestamp] [$tag] $msg\n"
+        synchronized(devLogLock) {
+            try {
+                FileOutputStream(file, true).use { fos ->
+                    fos.write(line.toByteArray(Charsets.UTF_8))
+                }
+                if (++devLogWriteCounter % 200 == 0) {
+                    rotateDevLogIfNeeded(file)
+                }
+            } catch (_: Throwable) {
+                // Ignore log write exceptions to protect dataplane latency
+            }
+        }
+    }
+
+    private fun rotateDevLogIfNeeded(file: File) {
+        try {
+            if (file.exists() && file.length() > 10 * 1024 * 1024L) { // 10 MB limit
+                val backup = File("${file.absolutePath}.1")
+                backup.delete()
+                file.renameTo(backup)
+            }
+        } catch (_: Throwable) {}
+    }
+
     companion object {
         const val BUFFER_HEADROOM = 80
         const val IP_PAYLOAD_OFFSET = BUFFER_HEADROOM + TurnMuxFrame.HEADER_SIZE
@@ -88,6 +131,9 @@ class TurnDataplaneRouter(
     fun start() {
         if (isRunning.getAndSet(true)) return
         logger.info("Starting TurnDataplaneRouter on interface ${tunDevice.interfaceName}")
+        if (config.devMode) {
+            writeDevLog("STARTUP", "TurnDataplaneRouter started (devMode=true, devLogPath=${config.devLogPath}, tun=${tunDevice.interfaceName}, ports=${config.listenPorts.size})")
+        }
 
         tunReaderThread = Thread({
             runTunToNettyLoop()
@@ -331,8 +377,13 @@ class TurnDataplaneRouter(
             serverIcePwd = effectiveSecret
         )
         ctx.writeAndFlush(DatagramPacket(Unpooled.wrappedBuffer(respBytes), msg.sender()))
+        val localPort = (ctx.channel().localAddress() as? InetSocketAddress)?.port
+        val clientIpStr = ClientSessionManager.intToIp(tunnelIp)
         logger.info("[STUN] ICE-Lite handshake success for {} (tunnelIp={}) on local port {}",
-            msg.sender(), ClientSessionManager.intToIp(tunnelIp), (ctx.channel().localAddress() as? InetSocketAddress)?.port)
+            msg.sender(), clientIpStr, localPort)
+        if (config.devMode) {
+            writeDevLog("STUN", "ICE-Lite handshake success for ${msg.sender()} (tunnelIp=$clientIpStr) on local port $localPort")
+        }
     }
 
     private fun handleInboundRtpOrMimic(
@@ -484,6 +535,9 @@ class TurnDataplaneRouter(
                     cipherSlice.capacity(),
                     msg.sender()
                 )
+                if (config.devMode) {
+                    writeDevLog("CIPHER-WARN", "Decrypt failed: code=$plainLen error='${session.noiseSession.lastDecryptError}' seq=$seq cipherLen=${cipherSlice.capacity()} from ${msg.sender()}")
+                }
             }
             return
         }
@@ -945,7 +999,13 @@ class TurnDataplaneRouter(
         }
         sb.append(" sched=").append(session.scheduler.snapshotDiag(nowNs))
         sb.append(" subpath=").append(session.subpathTracker.snapshotDiag(nowNs))
-        logger.info("[TURN-DIAG] sb-srv {}", sb.toString())
+        val diagStr = sb.toString()
+        logger.info("[TURN-DIAG] sb-srv {}", diagStr)
+        if (config.devMode) {
+            val clientIpStr = ClientSessionManager.intToIp(session.tunnelIp)
+            val modeStr = if (session.isDirectWebRtc) "DIRECT" else "RELAY"
+            writeDevLog("TURN-DIAG", "client=$clientIpStr mode=$modeStr $diagStr")
+        }
     }
 
     private fun maybeSendServerTelemetry(session: ClientSession, buffer: ByteBuffer) {

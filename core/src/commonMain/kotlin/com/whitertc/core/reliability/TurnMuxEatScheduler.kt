@@ -7,6 +7,7 @@ import kotlin.math.min
 import kotlin.math.round
 import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.concurrency.synchronized
+import com.whitertc.core.logging.WhiteLogger
 import com.whitertc.core.protocol.MediaTrackProfile
 import com.whitertc.core.protocol.NetworkFlowHash
 import com.whitertc.core.protocol.WebRtcPacingController
@@ -390,7 +391,11 @@ class TurnMuxEatScheduler(
      */
     fun getPacingWaitNanos(nowNs: Long = monotonicNanos(), pktLenBytes: Int = 1360): Long {
         if (isDirectWebRtc) {
-            return directPacer.getNextSendDelayNs(pktLenBytes, nowNs)
+            val delayNs = directPacer.getNextSendDelayNs(pktLenBytes, nowNs)
+            if (delayNs > 3_000_000L && WhiteLogger.isDebugEnabled) {
+                WhiteLogger.d("PACER") { "Direct pacer throttle: ${delayNs / 1_000_000L}ms for pktLen=$pktLenBytes" }
+            }
+            return delayNs
         }
         synchronized(pathLock) {
             var minRefillWaitNs = Long.MAX_VALUE

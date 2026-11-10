@@ -2,6 +2,7 @@ package com.whitertc.core.reliability
 
 import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.concurrency.synchronized
+import com.whitertc.core.logging.WhiteLogger
 import com.whitertc.core.protocol.NetworkFlowHash
 import com.whitertc.core.time.monotonicNanos
 
@@ -115,6 +116,9 @@ class PerFlowSequencer(
             if (distance >= windowSize) {
                 // Gap too wide — force flush to prevent stalled flow
                 totalForceFlushesTriggered.incrementAndGet()
+                if (WhiteLogger.isDebugEnabled) {
+                    WhiteLogger.d("SEQUENCER") { "Force flush flow 0x${state.flowId.toString(16)} up to targetSeq=$flowSeq" }
+                }
                 forceFlushUpTo(state, flowSeq, deliverToTun)
                 deliverToTun(packet)
                 state.nextExpectedSeq = flowSeq + 1
@@ -177,6 +181,9 @@ class PerFlowSequencer(
         if (minSeq != Long.MAX_VALUE && (nowNanos - oldestArrival) >= holdTimeoutNanos) {
             // Gap hold timeout expired for missing packet(s) before minSeq — advance to minSeq and flush consecutive
             totalGapTimeoutsTriggered.incrementAndGet()
+            if (WhiteLogger.isDebugEnabled) {
+                WhiteLogger.d("SEQUENCER") { "Gap timeout expired for flow 0x${state.flowId.toString(16)}: skip to seq=$minSeq, held ${(nowNanos - oldestArrival) / 1_000_000L}ms" }
+            }
             state.nextExpectedSeq = minSeq
             flushConsecutive(state, deliverToTun)
         }

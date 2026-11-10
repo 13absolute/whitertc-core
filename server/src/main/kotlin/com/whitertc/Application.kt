@@ -36,7 +36,7 @@ fun main(args: Array<String>) {
     }
 
     val config = ServerConfig.load(args)
-    logger.info("Starting WhiteRTC Server on ${config.listenPorts.size} ports: ${config.listenPorts.joinToString(", ")} (MTU: ${config.mtu}, HTTP port: ${config.httpPort})")
+    logger.info("Starting WhiteRTC Server on ${config.listenPorts.size} ports: ${config.listenPorts.joinToString(", ")} (MTU: ${config.mtu}, HTTP port: ${config.httpPort}, DevMode: ${config.devMode}${if (config.devMode) " -> ${config.devLogPath}" else ""})")
     val secretBytes = config.sharedSecret.toByteArray(Charsets.UTF_8).copyOf(32)
 
     val tunDevice: TunDevice = try {

@@ -351,6 +351,99 @@ def cmd_update(args=None):
     else:
         print(f"\n{CLR_RED}Ошибка при обновлении (код {res.returncode}).{CLR_RESET}\n")
 
+def cmd_dev(args=None):
+    cfg_paths = ["/opt/whitertc/config.env", "/opt/white-proxy/config.env", "./config.env"]
+    cfg_path = "/opt/whitertc/config.env"
+    for p in cfg_paths:
+        if os.path.exists(p):
+            cfg_path = p
+            break
+    log_path = "/opt/whitertc/data/dev.log"
+    action = args[0].lower() if args and len(args) > 0 else "status"
+
+    current_val = "false"
+    lines = []
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+        for l in lines:
+            if l.startswith("WHITE_PROXY_DEV_MODE="):
+                current_val = l.split("=", 1)[1].strip().lower()
+
+    if action in ("on", "enable", "1", "true"):
+        new_lines = []
+        found = False
+        for l in lines:
+            if l.startswith("WHITE_PROXY_DEV_MODE="):
+                new_lines.append("WHITE_PROXY_DEV_MODE=true\n")
+                found = True
+            else:
+                new_lines.append(l)
+        if not found:
+            new_lines.append("WHITE_PROXY_DEV_MODE=true\n")
+        try:
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.writelines(new_lines)
+            subprocess.run("systemctl restart whitertc-core.service 2>/dev/null || true", shell=True)
+            print(f"{CLR_GREEN}{CLR_BOLD}✅ Dev Mode ВКЛЮЧЕН!{CLR_RESET}")
+            print(f"{CLR_CYAN}Ядро перезапущено. Логи пишутся в: {log_path}{CLR_RESET}")
+            print(f"{CLR_YELLOW}Для просмотра логов в реальном времени: whitertc-admin logs -f{CLR_RESET}")
+        except Exception as e:
+            print(f"{CLR_RED}Ошибка записи в {cfg_path}: {e}{CLR_RESET}")
+    elif action in ("off", "disable", "0", "false"):
+        new_lines = []
+        found = False
+        for l in lines:
+            if l.startswith("WHITE_PROXY_DEV_MODE="):
+                new_lines.append("WHITE_PROXY_DEV_MODE=false\n")
+                found = True
+            else:
+                new_lines.append(l)
+        if not found:
+            new_lines.append("WHITE_PROXY_DEV_MODE=false\n")
+        try:
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.writelines(new_lines)
+            subprocess.run("systemctl restart whitertc-core.service 2>/dev/null || true", shell=True)
+            print(f"{CLR_YELLOW}{CLR_BOLD}⏹ Dev Mode ВЫКЛЮЧЕН.{CLR_RESET}")
+            print(f"{CLR_GRAY}Ядро перезапущено в обычном режиме.{CLR_RESET}")
+        except Exception as e:
+            print(f"{CLR_RED}Ошибка записи в {cfg_path}: {e}{CLR_RESET}")
+    else:
+        is_on = current_val in ("true", "1", "yes")
+        status_str = f"{CLR_GREEN}АКТИВЕН{CLR_RESET}" if is_on else f"{CLR_GRAY}ВЫКЛЮЧЕН{CLR_RESET}"
+        print(f"\n{CLR_BOLD}Статус Dev Mode ядра:{CLR_RESET} {status_str}")
+        print(f"Конфиг:      {cfg_path}")
+        print(f"Файл логов:  {log_path}")
+        if os.path.exists(log_path):
+            size_mb = os.path.getsize(log_path) / (1024 * 1024)
+            print(f"Размер лога: {size_mb:.2f} MB")
+        else:
+            print(f"Размер лога: 0 B (лог-файл пока пуст)")
+        print(f"\nУправление: {CLR_YELLOW}whitertc-admin dev on{CLR_RESET} | {CLR_YELLOW}whitertc-admin dev off{CLR_RESET}\n")
+
+def cmd_logs(args=None):
+    log_path = "/opt/whitertc/data/dev.log"
+    follow = "-f" in (args or [])
+    lines_count = 50
+    for a in (args or []):
+        if a.isdigit():
+            lines_count = int(a)
+        elif a.startswith("-n"):
+            val = a[2:].strip() or (args[args.index(a) + 1] if args.index(a) + 1 < len(args) else "50")
+            if val.isdigit():
+                lines_count = int(val)
+
+    if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
+        cmd = f"tail {'-f' if follow else f'-n {lines_count}'} {log_path}"
+    else:
+        print(f"{CLR_YELLOW}Лог-файл {log_path} не найден или пуст. Чтение из systemd journal...{CLR_RESET}")
+        cmd = f"journalctl -u whitertc-core.service {'-f' if follow else f'-n {lines_count}'} --no-pager"
+    try:
+        subprocess.run(cmd, shell=True)
+    except KeyboardInterrupt:
+        pass
+
 def interactive_menu():
     while True:
         print(f"\n{CLR_BOLD}===================================================={CLR_RESET}")
@@ -366,10 +459,12 @@ def interactive_menu():
         print(f" [8]  {CLR_GREEN}Кто сейчас в сети{CLR_RESET} (онлайн-сессии)")
         print(f" [9]  {CLR_YELLOW}Установить квоту трафика{CLR_RESET} (ГБ)")
         print(f" [10] {CLR_CYAN}Обновить WhiteRTC до последней версии{CLR_RESET}")
+        print(f" [11] {CLR_YELLOW}Dev Mode (диагностические логи){CLR_RESET}")
+        print(f" [12] {CLR_CYAN}Просмотр логов ядра (live tail){CLR_RESET}")
         print(f" [0]  Выход")
         print(f"====================================================")
 
-        choice = input(f"{CLR_BOLD}Выберите действие [0-10]: {CLR_RESET}").strip()
+        choice = input(f"{CLR_BOLD}Выберите действие [0-12]: {CLR_RESET}").strip()
         if choice == "1":
             cmd_list()
         elif choice == "2":
@@ -390,6 +485,10 @@ def interactive_menu():
             cmd_quota([])
         elif choice == "10":
             cmd_update([])
+        elif choice == "11":
+            cmd_dev([])
+        elif choice == "12":
+            cmd_logs(["-f"])
         elif choice in ("0", "q", "exit"):
             print("Выход.")
             break
@@ -410,6 +509,8 @@ def print_help():
   whitertc-admin unfreeze <id>       Разморозить клиента
   whitertc-admin delete <id>         Удалить клиента
   whitertc-admin info                Статус ноды и ядра
+  whitertc-admin dev [on|off|status] Управление Dev Mode (диагностика в dev.log)
+  whitertc-admin logs [-f] [N]       Просмотр диагностических логов dev.log
   whitertc-admin backup [каталог]    Создать моментальный снимок базы (VACUUM INTO)
   whitertc-admin update [тег=latest] Обновить WhiteRTC до последней версии
   whitertc-admin qr "<white://...>"  Вывести QR-код для ссылки
@@ -446,6 +547,10 @@ def main():
         cmd_quota(args)
     elif cmd in ("update", "upgrade"):
         cmd_update(args)
+    elif cmd in ("dev", "devmode", "dev-mode"):
+        cmd_dev(args)
+    elif cmd in ("logs", "log"):
+        cmd_logs(args)
     elif cmd == "qr":
         if args:
             print_qr(args[0])
@@ -456,7 +561,6 @@ def main():
     else:
         print(f"{CLR_RED}Неизвестная команда: {cmd}{CLR_RESET}")
         print_help()
-
 
 if __name__ == "__main__":
     main()

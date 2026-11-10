@@ -1934,7 +1934,16 @@ class WhiteTunnelEngine(
                 channels = telemetryList
             )
 
-            if (flowSequencer.totalOutOfOrderBuffered.get() > 0) {
+            if (WhiteLogger.isDebugEnabled) {
+                val schedDiag = eatScheduler.snapshotDiag()
+                val seqDiag = "OoO=${flowSequencer.totalOutOfOrderBuffered.get()}, Gaps=${flowSequencer.totalGapTimeoutsTriggered.get()}, LateDup=${flowSequencer.totalLateDuplicates.get()}"
+                val modeStr = if (currentUsedDirect) "DIRECT" else "RELAY"
+                val upMbps = (speedOut * 8.0) / 1_000_000.0
+                val dnMbps = (speedIn * 8.0) / 1_000_000.0
+                WhiteLogger.d("NET-DIAG") {
+                    "[$modeStr] up=${(upMbps * 100).toLong() / 100.0}M, dn=${(dnMbps * 100).toLong() / 100.0}M, rtt=${lastPingMs.load()}ms, ch=${curChannels.size}/$targetCount | Sched: $schedDiag | Seq: $seqDiag"
+                }
+            } else if (flowSequencer.totalOutOfOrderBuffered.get() > 0) {
                 WhiteLogger.i("WhiteTunnelEngine") {
                     "[SEQUENCER] OutOfOrder=${flowSequencer.totalOutOfOrderBuffered.get()}, GapTimeouts=${flowSequencer.totalGapTimeoutsTriggered.get()}, ForceFlushes=${flowSequencer.totalForceFlushesTriggered.get()}, LateDuplicates=${flowSequencer.totalLateDuplicates.get()}"
                 }

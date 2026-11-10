@@ -24,7 +24,9 @@ data class ServerJsonConfig(
     val httpPort: Int? = null,
     val httpHost: String? = null,
     val workerThreads: Int? = null,
-    val sessionInactivityTimeoutMs: Long? = null
+    val sessionInactivityTimeoutMs: Long? = null,
+    val devMode: Boolean? = null,
+    val devLogPath: String? = null
 )
 
 data class ServerConfig(
@@ -41,7 +43,9 @@ data class ServerConfig(
     val workerThreads: Int = Runtime.getRuntime().availableProcessors(),
     val sessionInactivityTimeoutMs: Long = 60_000L,
     val httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
-    val httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: "127.0.0.1"
+    val httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: "127.0.0.1",
+    val devMode: Boolean = System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"),
+    val devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log"
 ) {
     constructor(
         listenPort: Int,
@@ -56,7 +60,9 @@ data class ServerConfig(
         workerThreads: Int = Runtime.getRuntime().availableProcessors(),
         sessionInactivityTimeoutMs: Long = 60_000L,
         httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
-        httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: "127.0.0.1"
+        httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: "127.0.0.1",
+        devMode: Boolean = System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"),
+        devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log"
     ) : this(
         publicHost = publicHost,
         listenPorts = listOf(listenPort),
@@ -150,10 +156,12 @@ data class ServerConfig(
             candidateFiles.add(File("/etc/whitertc/config.json"))
 
             val configFile = candidateFiles.firstOrNull { it.exists() && it.isFile }
+            val isDevArg = args.contains("--dev")
+            val devLogArg = args.firstOrNull { it.startsWith("--dev-log=") }?.substringAfter("--dev-log=")
 
-            if (configFile != null) {
+            val baseConfig = if (configFile != null) {
                 logger.info("Found server JSON config file: {}", configFile.absolutePath)
-                return try {
+                try {
                     val content = configFile.readText(Charsets.UTF_8)
                     val json = jsonFormat.decodeFromString<ServerJsonConfig>(content)
                     from(json)
@@ -161,10 +169,15 @@ data class ServerConfig(
                     logger.error("Failed to parse config file ${configFile.absolutePath}: ${e.message}. Falling back to defaults.", e)
                     ServerConfig()
                 }
+            } else {
+                logger.info("No config.json found at search paths. Using environment variables and built-in defaults.")
+                ServerConfig()
             }
 
-            logger.info("No config.json found at search paths. Using environment variables and built-in defaults.")
-            return ServerConfig()
+            return baseConfig.copy(
+                devMode = if (isDevArg) true else baseConfig.devMode,
+                devLogPath = devLogArg ?: baseConfig.devLogPath
+            )
         }
 
         fun from(json: ServerJsonConfig): ServerConfig {
@@ -229,6 +242,13 @@ data class ServerConfig(
                 ?: System.getenv("WHITE_PROXY_HTTP_HOST")
                 ?: "127.0.0.1"
 
+            val devMode = json.devMode
+                ?: (System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"))
+
+            val devLogPath = json.devLogPath
+                ?: System.getenv("WHITE_PROXY_DEV_LOG")
+                ?: "/opt/whitertc/data/dev.log"
+
             return ServerConfig(
                 publicHost = publicHost,
                 listenPorts = resolvedPorts,
@@ -243,7 +263,9 @@ data class ServerConfig(
                 workerThreads = workerThreads,
                 sessionInactivityTimeoutMs = sessionInactivityTimeoutMs,
                 httpPort = httpPort,
-                httpHost = httpHost
+                httpHost = httpHost,
+                devMode = devMode,
+                devLogPath = devLogPath
             )
         }
 
