@@ -17,8 +17,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.time.Clock
-import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -132,10 +130,10 @@ class TelegramBotService(
                                 appendLine("👤 *Создание нового клиента*")
                                 appendLine(DIVIDER)
                                 appendLine("Введите имя клиента в ответном сообщении:")
-                                append("_(от 2 до 32 символов: a-z, 0-9, _, -)_")
+                                append("_(от 2 до 32 символов: латиница, цифры, дефис, подчеркивание)_")
                             }
-                            botInstance?.sendMessage(
-                                chatId = ChatId.fromId(senderId),
+                            sendMessageSafe(
+                                chatId = senderId,
                                 text = addText,
                                 parseMode = ParseMode.MARKDOWN,
                                 replyMarkup = InlineKeyboardMarkup.createSingleRowKeyboard(
@@ -177,11 +175,11 @@ class TelegramBotService(
                                     val errText = buildString {
                                         appendLine("⚠️ *Недопустимое имя клиента*")
                                         appendLine(DIVIDER)
-                                        appendLine("Имя должно содержать от 2 до 32 символов (латиница, цифры, `_`, `-`).")
+                                        appendLine("Имя должно содержать от 2 до 32 символов (латиница, цифры, дефис, подчеркивание).")
                                         append("Попробуйте снова или нажмите кнопку отмены:")
                                     }
-                                    botInstance?.sendMessage(
-                                        chatId = ChatId.fromId(senderId),
+                                    sendMessageSafe(
+                                        chatId = senderId,
                                         text = errText,
                                         parseMode = ParseMode.MARKDOWN,
                                         replyMarkup = InlineKeyboardMarkup.createSingleRowKeyboard(
@@ -208,12 +206,12 @@ class TelegramBotService(
                                 )
 
                                 val durText = buildString {
-                                    appendLine("⏳ *Срок действия подписки: ${text}*")
+                                    appendLine("⏳ *Срок действия подписки: ${escapeMarkdown(text)}*")
                                     appendLine(DIVIDER)
                                     append("Выберите период действия аккаунта:")
                                 }
-                                botInstance?.sendMessage(
-                                    chatId = ChatId.fromId(senderId),
+                                sendMessageSafe(
+                                    chatId = senderId,
                                     text = durText,
                                     parseMode = ParseMode.MARKDOWN,
                                     replyMarkup = durationKeyboard
@@ -274,11 +272,11 @@ class TelegramBotService(
     fun notifyAdmin(message: String, markup: InlineKeyboardMarkup? = null) {
         val admin = adminChatId ?: return
         try {
-            botInstance?.sendMessage(
-                chatId = ChatId.fromId(admin),
+            sendMessageSafe(
+                chatId = admin,
                 text = message,
-                parseMode = ParseMode.MARKDOWN,
-                replyMarkup = markup
+                replyMarkup = markup,
+                parseMode = ParseMode.MARKDOWN
             )
         } catch (e: Exception) {
             logger.error("[TELEGRAM] Failed to notify admin: {}", e.message)
@@ -303,7 +301,7 @@ class TelegramBotService(
                     appendLine("👤 *Создание нового клиента*")
                     appendLine(DIVIDER)
                     appendLine("Введите имя клиента в ответном сообщении:")
-                    append("_(от 2 до 32 символов: a-z, 0-9, _, -)_")
+                    append("_(от 2 до 32 символов: латиница, цифры, дефис, подчеркивание)_")
                 }
                 sendOrEditMessage(
                     chatId = chatId,
@@ -375,7 +373,7 @@ class TelegramBotService(
                 )
 
                 val quotaText = buildString {
-                    appendLine("📊 *Квота трафика: ${userName}*")
+                    appendLine("📊 *Квота трафика: ${escapeMarkdown(userName)}*")
                     appendLine(DIVIDER)
                     appendLine("Текущий лимит: *${curQuota}*")
                     appendLine()
@@ -421,7 +419,7 @@ class TelegramBotService(
                     )
                 )
                 val confirmText = buildString {
-                    appendLine("⚠️ *Удаление клиента: ${userName}*")
+                    appendLine("⚠️ *Удаление клиента: ${escapeMarkdown(userName)}*")
                     appendLine(DIVIDER)
                     appendLine("Вы действительно хотите удалить данного клиента?")
                     append("Все активные подключения и конфигурации будут аннулированы.")
@@ -508,14 +506,45 @@ class TelegramBotService(
         }
     }
 
+    private fun escapeMarkdown(text: String): String {
+        return text.replace("_", "\\_")
+            .replace("*", "\\*")
+            .replace("`", "\\`")
+            .replace("[", "\\[")
+    }
+
+    private fun sendMessageSafe(
+        chatId: Long,
+        text: String,
+        replyMarkup: ReplyMarkup? = null,
+        parseMode: ParseMode? = ParseMode.MARKDOWN
+    ) {
+        val result = botInstance?.sendMessage(
+            chatId = ChatId.fromId(chatId),
+            text = text,
+            parseMode = parseMode,
+            replyMarkup = replyMarkup
+        )
+
+        if (result?.isSuccess != true && parseMode != null) {
+            logger.warn("[TELEGRAM] sendMessage with parseMode={} failed, fallback to plain text", parseMode)
+            botInstance?.sendMessage(
+                chatId = ChatId.fromId(chatId),
+                text = text,
+                parseMode = null,
+                replyMarkup = replyMarkup
+            )
+        }
+    }
+
     private suspend fun handleCreateUser(chatId: Long, name: String, days: Int, previousMessageId: Long? = null) {
         try {
             val (user, link) = subscriptionService.createUser(name, days)
             sendQrAndLink(chatId, user, link, previousMessageId)
         } catch (e: Exception) {
             logger.error("[TELEGRAM] Failed to create user {}: {}", name, e.message)
-            botInstance?.sendMessage(
-                chatId = ChatId.fromId(chatId),
+            sendMessageSafe(
+                chatId = chatId,
                 text = "❌ Ошибка при создании клиента: ${e.message}"
             )
         }
@@ -529,7 +558,7 @@ class TelegramBotService(
         parseMode: ParseMode? = ParseMode.MARKDOWN
     ) {
         if (messageId != null) {
-            val (response, _) = botInstance?.editMessageText(
+            val (editResponse, _) = botInstance?.editMessageText(
                 chatId = ChatId.fromId(chatId),
                 messageId = messageId,
                 text = text,
@@ -537,19 +566,14 @@ class TelegramBotService(
                 replyMarkup = replyMarkup
             ) ?: Pair(null, null)
 
-            if (response?.isSuccessful == true) {
+            if (editResponse?.isSuccessful == true) {
                 return
             }
             // Если редактирование не удалось (например, предыдущее сообщение было фото),
             // удаляем его и отправляем свежее текстовое
             botInstance?.deleteMessage(ChatId.fromId(chatId), messageId)
         }
-        botInstance?.sendMessage(
-            chatId = ChatId.fromId(chatId),
-            text = text,
-            parseMode = parseMode,
-            replyMarkup = replyMarkup
-        )
+        sendMessageSafe(chatId, text, replyMarkup, parseMode)
     }
 
     private fun sendQrAndLink(chatId: Long, user: UserDto, link: String, previousMessageId: Long? = null) {
@@ -566,7 +590,7 @@ class TelegramBotService(
 
         val subUrl = user.subscriptionUrl.orEmpty()
         val caption = buildString {
-            appendLine("✅ *Клиент ${user.name} готов!*")
+            appendLine("✅ *Клиент ${escapeMarkdown(user.name)} готов!*")
             appendLine(DIVIDER)
             appendLine("🆔 ID: `#${user.id}`")
             appendLine("🌐 IP туннеля: `${user.tunnelIp}`")
@@ -593,19 +617,29 @@ class TelegramBotService(
         )
 
         if (qrBytes != null) {
-            botInstance?.sendPhoto(
+            val (photoResponse, photoErr) = botInstance?.sendPhoto(
                 chatId = ChatId.fromId(chatId),
                 photo = TelegramFile.ByByteArray(qrBytes, "${user.name}_qr.png"),
                 caption = caption,
                 parseMode = ParseMode.MARKDOWN,
                 replyMarkup = keyboard
-            )
+            ) ?: Pair(null, null)
+
+            if (photoResponse?.isSuccessful != true) {
+                logger.warn("[TELEGRAM] sendPhoto failed: {}, fallback to text message", photoErr?.message ?: photoResponse?.code())
+                sendMessageSafe(
+                    chatId = chatId,
+                    text = caption,
+                    replyMarkup = keyboard,
+                    parseMode = ParseMode.MARKDOWN
+                )
+            }
         } else {
-            sendOrEditMessage(
+            sendMessageSafe(
                 chatId = chatId,
-                messageId = null,
                 text = caption,
-                replyMarkup = keyboard
+                replyMarkup = keyboard,
+                parseMode = ParseMode.MARKDOWN
             )
         }
     }
@@ -669,9 +703,10 @@ class TelegramBotService(
 
         val quotaStr = if (user.quotaBytes != null) " / ${formatBytes(user.quotaBytes)}" else " (безлимит)"
         val subUrl = user.subscriptionUrl.orEmpty()
+        val primaryLink = subscriptionService.getUserWithLink(user.id)?.second.orEmpty()
 
         val cardText = buildString {
-            appendLine("👤 *Карточка клиента: ${user.name}*")
+            appendLine("👤 *Карточка клиента: ${escapeMarkdown(user.name)}*")
             appendLine(DIVIDER)
             appendLine("🆔 ID: `#${user.id}`")
             appendLine("🌐 IP туннеля: `${user.tunnelIp}`")
@@ -682,7 +717,12 @@ class TelegramBotService(
             if (subUrl.isNotBlank()) {
                 appendLine(DIVIDER)
                 appendLine("🔗 *Ссылка на подписку:*")
-                append("`${subUrl}`")
+                appendLine("`${subUrl}`")
+            }
+            if (primaryLink.isNotBlank()) {
+                appendLine()
+                appendLine("📱 *Прямой ключ WhiteRTC (white://):*")
+                append("`${primaryLink}`")
             }
         }
 
@@ -781,7 +821,7 @@ class TelegramBotService(
                     val mode = if (s.isWebRtcMimic) "WebRTC Mimic" else "TURN Datagram"
                     val ago = if (s.lastSeenAgoSeconds <= 5) "только что" else "${s.lastSeenAgoSeconds} сек. назад"
                     val channelsWord = formatChannels(s.activeChannelsCount)
-                    appendLine("👤 *${s.userName}* (`#${s.userId}`)")
+                    appendLine("👤 *${escapeMarkdown(s.userName)}* (`#${s.userId}`)")
                     appendLine("🌐 IP туннеля: `${s.tunnelIp}`")
                     appendLine("🌍 Внешний IP: `${s.realAddress}`")
                     appendLine("⚡ Режим: *${mode}* (${s.activeChannelsCount} $channelsWord)")
