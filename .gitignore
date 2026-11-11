@@ -28,6 +28,7 @@ research_*_extracted.txt
 *_extracted.txt
 plugins/
 benchmarks/__pycache__/
+benchmarks/*.json
 __pycache__/
 **/__pycache__/
 *.stale/
