@@ -372,41 +372,54 @@ def cmd_dev(args=None):
 
     if action in ("on", "enable", "1", "true"):
         new_lines = []
-        found = False
+        found_dev = False
+        found_host = False
         for l in lines:
             if l.startswith("WHITE_PROXY_DEV_MODE="):
                 new_lines.append("WHITE_PROXY_DEV_MODE=true\n")
-                found = True
+                found_dev = True
+            elif l.startswith("WHITE_PROXY_HTTP_HOST="):
+                new_lines.append("WHITE_PROXY_HTTP_HOST=0.0.0.0\n")
+                found_host = True
             else:
                 new_lines.append(l)
-        if not found:
+        if not found_dev:
             new_lines.append("WHITE_PROXY_DEV_MODE=true\n")
+        if not found_host:
+            new_lines.append("WHITE_PROXY_HTTP_HOST=0.0.0.0\n")
         try:
             with open(cfg_path, "w", encoding="utf-8") as f:
                 f.writelines(new_lines)
             subprocess.run("systemctl restart whitertc-core.service 2>/dev/null || true", shell=True)
             print(f"{CLR_GREEN}{CLR_BOLD}✅ Dev Mode ВКЛЮЧЕН!{CLR_RESET}")
             print(f"{CLR_CYAN}Ядро перезапущено. Логи пишутся в: {log_path}{CLR_RESET}")
+            print(f"{CLR_CYAN}HTTP-сервер слушает 0.0.0.0:8089 (доступен для замеров){CLR_RESET}")
             print(f"{CLR_YELLOW}Для просмотра логов в реальном времени: whitertc-admin logs -f{CLR_RESET}")
         except Exception as e:
             print(f"{CLR_RED}Ошибка записи в {cfg_path}: {e}{CLR_RESET}")
     elif action in ("off", "disable", "0", "false"):
         new_lines = []
-        found = False
+        found_dev = False
+        found_host = False
         for l in lines:
             if l.startswith("WHITE_PROXY_DEV_MODE="):
                 new_lines.append("WHITE_PROXY_DEV_MODE=false\n")
-                found = True
+                found_dev = True
+            elif l.startswith("WHITE_PROXY_HTTP_HOST="):
+                new_lines.append("WHITE_PROXY_HTTP_HOST=127.0.0.1\n")
+                found_host = True
             else:
                 new_lines.append(l)
-        if not found:
+        if not found_dev:
             new_lines.append("WHITE_PROXY_DEV_MODE=false\n")
+        if not found_host:
+            new_lines.append("WHITE_PROXY_HTTP_HOST=127.0.0.1\n")
         try:
             with open(cfg_path, "w", encoding="utf-8") as f:
                 f.writelines(new_lines)
             subprocess.run("systemctl restart whitertc-core.service 2>/dev/null || true", shell=True)
             print(f"{CLR_YELLOW}{CLR_BOLD}⏹ Dev Mode ВЫКЛЮЧЕН.{CLR_RESET}")
-            print(f"{CLR_GRAY}Ядро перезапущено в обычном режиме.{CLR_RESET}")
+            print(f"{CLR_GRAY}Ядро перезапущено в обычном режиме (HTTP слушает только 127.0.0.1).{CLR_RESET}")
         except Exception as e:
             print(f"{CLR_RED}Ошибка записи в {cfg_path}: {e}{CLR_RESET}")
     else:

@@ -42,10 +42,10 @@ data class ServerConfig(
     val mtu: Int = System.getenv("WHITE_PROXY_MTU")?.toIntOrNull() ?: WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
     val workerThreads: Int = Runtime.getRuntime().availableProcessors(),
     val sessionInactivityTimeoutMs: Long = 60_000L,
-    val httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
-    val httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: "127.0.0.1",
     val devMode: Boolean = System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"),
-    val devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log"
+    val devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log",
+    val httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
+    val httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: (if (devMode) "0.0.0.0" else "127.0.0.1")
 ) {
     constructor(
         listenPort: Int,
@@ -59,10 +59,10 @@ data class ServerConfig(
         mtu: Int = System.getenv("WHITE_PROXY_MTU")?.toIntOrNull() ?: WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
         workerThreads: Int = Runtime.getRuntime().availableProcessors(),
         sessionInactivityTimeoutMs: Long = 60_000L,
-        httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
-        httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: "127.0.0.1",
         devMode: Boolean = System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"),
-        devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log"
+        devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log",
+        httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
+        httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: (if (devMode) "0.0.0.0" else "127.0.0.1")
     ) : this(
         publicHost = publicHost,
         listenPorts = listOf(listenPort),
@@ -238,12 +238,12 @@ data class ServerConfig(
                 ?: System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull()
                 ?: 8089
 
-            val httpHost = json.httpHost
-                ?: System.getenv("WHITE_PROXY_HTTP_HOST")
-                ?: "127.0.0.1"
-
             val devMode = json.devMode
                 ?: (System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"))
+
+            val httpHost = json.httpHost
+                ?: System.getenv("WHITE_PROXY_HTTP_HOST")
+                ?: (if (devMode) "0.0.0.0" else "127.0.0.1")
 
             val devLogPath = json.devLogPath
                 ?: System.getenv("WHITE_PROXY_DEV_LOG")

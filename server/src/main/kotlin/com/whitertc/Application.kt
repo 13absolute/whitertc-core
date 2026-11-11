@@ -2,13 +2,17 @@ package com.whitertc
 
 import java.io.File
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.Application
 import io.ktor.server.application.call
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.netty.Netty
+import io.ktor.server.request.receiveStream
 import io.ktor.server.request.receiveText
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.serialization.encodeToString
@@ -19,6 +23,7 @@ import com.whitertc.server.config.ServerConfig
 import com.whitertc.server.net.TurnEpollServer
 import com.whitertc.server.router.TurnDataplaneRouter
 import com.whitertc.server.session.ClientSessionManager
+import com.whitertc.server.test.TwampUdpReflector
 import com.whitertc.server.tun.LinuxNetworkSetup
 import com.whitertc.server.tun.LinuxTunDevice
 import com.whitertc.server.tun.TunDevice
@@ -66,9 +71,15 @@ fun main(args: Array<String>) {
     }
 
     var ktorServer: io.ktor.server.engine.EmbeddedServer<*, *>? = null
+    var twampReflector: TwampUdpReflector? = null
+
+    if (config.devMode) {
+        twampReflector = TwampUdpReflector(8625).apply { start() }
+    }
 
     Runtime.getRuntime().addShutdownHook(Thread {
         logger.info("Shutting down WhiteRTC server...")
+        try { twampReflector?.close() } catch (_: Exception) {}
         try { ktorServer?.stop(1000, 2000) } catch (_: Exception) {}
         epollServer.close()
         router.close()
@@ -77,6 +88,46 @@ fun main(args: Array<String>) {
     try {
         val server = embeddedServer(Netty, port = config.httpPort, host = config.httpHost) {
             routing {
+                if (config.devMode) {
+                    get("/speedtest/download") {
+                        val sizeMb = call.request.queryParameters["sizeMb"]?.toIntOrNull()?.coerceIn(1, 100) ?: 10
+                        val totalBytes = sizeMb.toLong() * 1024L * 1024L
+                        val chunk = ByteArray(64 * 1024)
+                        call.response.headers.append(HttpHeaders.ContentLength, totalBytes.toString())
+                        call.respondOutputStream(
+                            contentType = ContentType.Application.OctetStream,
+                            status = HttpStatusCode.OK
+                        ) {
+                            var written = 0L
+                            while (written < totalBytes) {
+                                val toWrite = minOf(chunk.size.toLong(), totalBytes - written).toInt()
+                                write(chunk, 0, toWrite)
+                                written += toWrite
+                                flush()
+                            }
+                        }
+                    }
+                    post("/speedtest/upload") {
+                        val contentLength = call.request.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: Long.MAX_VALUE
+                        val startNs = System.nanoTime()
+                        var totalBytes = 0L
+                        val buffer = ByteArray(64 * 1024)
+                        val stream = call.receiveStream()
+                        while (totalBytes < contentLength) {
+                            val toRead = minOf(buffer.size.toLong(), contentLength - totalBytes).toInt()
+                            val read = stream.read(buffer, 0, toRead)
+                            if (read < 0) break
+                            totalBytes += read
+                        }
+                        val elapsedSec = maxOf(0.0001, (System.nanoTime() - startNs) / 1_000_000_000.0)
+                        val mbps = (totalBytes * 8.0) / (elapsedSec * 1_000_000.0)
+                        logger.info("[SPEEDTEST] Upload test complete: totalBytes={} in {}s -> {} Mbps", totalBytes, "%.3f".format(elapsedSec), "%.2f".format(mbps))
+                        call.respondText(
+                            """{"bytes":$totalBytes,"durationSec":$elapsedSec,"mbps":$mbps}""",
+                            ContentType.Application.Json
+                        )
+                    }
+                }
                 post("/core/rpc") {
                     val adminSecretHeader = call.request.headers["X-Core-Secret"]
                     if (adminSecretHeader != config.coreSecret && adminSecretHeader != config.stunSecret && adminSecretHeader != config.sharedSecret) {
