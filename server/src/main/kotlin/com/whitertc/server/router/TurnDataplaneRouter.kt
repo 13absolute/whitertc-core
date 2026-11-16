@@ -655,6 +655,7 @@ class TurnDataplaneRouter(
     ) {
         if (plainLen < TurnMuxFrame.HEADER_SIZE) return
         val header = TurnMuxFrame.readHeader(buffer, plainOffset)
+        header.transportTier?.let { session.onClientTierReported(it) }
 
         session.subpathTracker.onPacketReceived(
             pathId = header.pathId,
@@ -730,11 +731,24 @@ class TurnDataplaneRouter(
             val version = (plainSlice.get(0).toInt() ushr 4) and 0x0F
             if (version == 4) {
                 val srcIp = plainSlice.getInt(12)
+                // Legitimate client packet using assigned tunnel IP or standard default client IP (translated by StatelessNat44)
+                if (srcIp == tunnelIp || srcIp == DEFAULT_CLIENT_IP) {
+                    return true
+                }
+                val isTunnelSubnet = (srcIp and 0xFFFFFF00.toInt()) == (tunnelIp and 0xFFFFFF00.toInt())
+                if (isTunnelSubnet) {
+                    logger.warn(
+                        "Anti-spoofing drop: packet src IP 0x{} impersonates tunnel subnet but does not match session tunnel IP 0x{}",
+                        Integer.toHexString(srcIp),
+                        Integer.toHexString(tunnelIp)
+                    )
+                    return false
+                }
                 val isPrivate = ((srcIp ushr 24) and 0xFF) == 10 || // 10.0.0.0/8
                         (((srcIp ushr 20) and 0xFFF) == 0xAC1) || // 172.16.0.0/12
                         (((srcIp ushr 16) and 0xFFFF) == 0xC0A8) || // 192.168.0.0/16
                         (((srcIp ushr 22) and 0x3FF) == 0x190) // 100.64.0.0/10 (CGNAT)
-                if (srcIp != tunnelIp && srcIp != DEFAULT_CLIENT_IP && !isPrivate) {
+                if (!isPrivate) {
                     logger.warn(
                         "Anti-spoofing drop: packet src IP 0x{} does not match session tunnel IP 0x{}",
                         Integer.toHexString(srcIp),
@@ -828,7 +842,7 @@ class TurnDataplaneRouter(
                         timestamp100us = ts,
                         pathSeqNum = pathSeq,
                         streamOrFlowId = flowHash,
-                        flagsOrReserved = 0,
+                        flagsOrReserved = TurnMuxFrame.encodeFlags(session.activeTier),
                         seqOrOffset = tseq
                     )
 
@@ -1028,7 +1042,7 @@ class TurnDataplaneRouter(
             timestamp100us = TurnMuxFrame.nowTimestamp100us(),
             pathSeqNum = 0L,
             streamOrFlowId = 0,
-            flagsOrReserved = 0,
+            flagsOrReserved = TurnMuxFrame.encodeFlags(session.activeTier),
             seqOrOffset = 0L
         )
 

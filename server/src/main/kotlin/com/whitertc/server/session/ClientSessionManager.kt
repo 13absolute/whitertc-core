@@ -20,9 +20,9 @@ import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.reliability.PerFlowSequencer
 import com.whitertc.core.reliability.TarotFecController
 import com.whitertc.core.reliability.TarotFecMode
-import com.whitertc.core.reliability.TransportMode
 import com.whitertc.core.reliability.TransportProfileConfig
 import com.whitertc.core.reliability.TransportProfileResolver
+import com.whitertc.core.reliability.TransportTier
 import com.whitertc.core.reliability.TurnMuxEatScheduler
 import org.slf4j.LoggerFactory
 
@@ -69,35 +69,49 @@ class ClientSession(
         get() = endpoints.maxOfOrNull { it.lastSeenNanos.get() } ?: 0L
 
     @Volatile
-    var activeMode: TransportMode = TransportMode.STANDARD_TURN
+    var activeTier: TransportTier = TransportTier.TIER_CONSTRAINED
         private set
 
-    val isDirectWebRtc: Boolean
-        get() = activeMode == TransportMode.DIRECT_WEBRTC
+    @Volatile
+    private var clientExplicitTier: TransportTier? = null
 
-    fun resolveActiveMode(): TransportMode {
+    init {
+        applyProfile(TransportProfileResolver.resolve(activeTier))
+    }
+
+    val isDirectWebRtc: Boolean
+        get() = activeTier == TransportTier.TIER_DIRECT
+
+    fun onClientTierReported(tier: TransportTier) {
+        clientExplicitTier = tier
+        if (activeTier != tier) {
+            val profile = TransportProfileResolver.resolve(tier)
+            applyProfile(profile)
+        }
+    }
+
+    fun resolveActiveTier(): TransportTier {
+        clientExplicitTier?.let { return it }
         val now = System.nanoTime()
         val activeEps = endpoints.filter { (now - it.lastSeenNanos.get()) < 10_000_000_000L }
         return when {
-            activeEps.any { it.isWebRtcMimic } -> TransportMode.DIRECT_WEBRTC
-            activeEps.any { it.hasChannelData } -> TransportMode.VK_CALLS_RELAY
-            endpoints.any { it.isWebRtcMimic } -> TransportMode.DIRECT_WEBRTC
-            endpoints.any { it.hasChannelData } -> TransportMode.VK_CALLS_RELAY
-            else -> TransportMode.STANDARD_TURN
+            activeEps.any { it.isWebRtcMimic } -> TransportTier.TIER_DIRECT
+            endpoints.any { it.isWebRtcMimic } -> TransportTier.TIER_DIRECT
+            else -> activeTier
         }
     }
 
     fun applyProfile(profile: TransportProfileConfig) {
-        val oldMode = activeMode
-        activeMode = profile.mode
+        val oldTier = activeTier
+        activeTier = profile.tier
         scheduler.applyProfile(profile)
         fecController.setMode(profile.defaultFecMode)
         fecController.autoAdapt = profile.autoAdaptFec
         logger.info(
             "[SESSION] Applied transport profile for client 0x{}: {} -> {} (rateBps={}, burst={}, fec={})",
             Integer.toHexString(tunnelIp),
-            oldMode,
-            profile.mode,
+            oldTier,
+            profile.tier,
             profile.channelRateBps,
             profile.bucketCapacityBytes,
             profile.defaultFecMode
@@ -105,9 +119,9 @@ class ClientSession(
     }
 
     fun checkAndSyncTransportProfile() {
-        val targetMode = resolveActiveMode()
-        if (targetMode != activeMode) {
-            val profile = TransportProfileResolver.resolve(targetMode)
+        val targetTier = resolveActiveTier()
+        if (targetTier != activeTier) {
+            val profile = TransportProfileResolver.resolve(targetTier)
             applyProfile(profile)
         }
     }
@@ -185,7 +199,6 @@ class ClientSession(
     ): Pair<ClientEndpoint, TurnMuxEatScheduler.ScheduleDecision>? {
         val size = endpoints.size
         if (size == 0) return null
-        checkAndSyncTransportProfile()
         scheduler.updateChannelCount(size)
         val decision = scheduler.schedulePacket(buf, offset, pktLenBytes)
         val endpoint = if (configuredPorts.size > 1) {
@@ -269,9 +282,8 @@ class ClientSessionManager(
         keyRegistry[tunnelIp] = keyBytes
         val existingSession = sessionsByIp[tunnelIp]
         if (existingSession != null) {
-            val newNoise = NoiseTunnelSession(
-                sendKeyBytes = keyBytes,
-                recvKeyBytes = keyBytes,
+            val newNoise = NoiseTunnelSession.createServer(
+                sharedSecret = keyBytes,
                 sessionIndex = tunnelIp
             )
             sessionsByIp[tunnelIp] = ClientSession(tunnelIp = tunnelIp, noiseSession = newNoise, configuredPorts = configuredPorts)
@@ -320,9 +332,8 @@ class ClientSessionManager(
     fun getOrCreateSession(tunnelIp: Int): ClientSession? {
         val secret = getSecretForIp(tunnelIp) ?: return null
         return sessionsByIp.computeIfAbsent(tunnelIp) { ip ->
-            val noise = NoiseTunnelSession(
-                sendKeyBytes = secret,
-                recvKeyBytes = secret,
+            val noise = NoiseTunnelSession.createServer(
+                sharedSecret = secret,
                 sessionIndex = ip
             )
             ClientSession(tunnelIp = ip, noiseSession = noise, configuredPorts = configuredPorts)

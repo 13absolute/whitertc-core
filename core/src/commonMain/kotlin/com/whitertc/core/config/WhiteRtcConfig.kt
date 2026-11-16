@@ -7,6 +7,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import com.whitertc.core.ipc.IpcVpnConfig
 import com.whitertc.core.protocol.WebRtcMimicFramer
+import com.whitertc.core.provider.RelayProviderRegistry
 
 @Serializable
 data class WhiteRtcConfig(
@@ -38,7 +39,11 @@ data class WhiteRtcConfig(
     fun targetChannelCount(isDirect: Boolean): Int = if (isDirect) directChannelCount else relayChannelCount
 
     fun toIpcVpnConfig(): IpcVpnConfig {
-        val isDirect = !connectionMode.equals(MODE_TURN, ignoreCase = true) && (providerType == PROVIDER_DIRECT_WEBRTC || signalingSource.isBlank())
+        val registeredProvider = RelayProviderRegistry.get(providerType)
+        val canRelay = providerType != PROVIDER_DIRECT_WEBRTC && (
+            signalingSource.isNotBlank() || (registeredProvider != null && registeredProvider.canHandle(signalingSource))
+        )
+        val isDirect = !connectionMode.equals(MODE_TURN, ignoreCase = true) && !canRelay
         val effectiveProvider = if (isDirect) {
             PROVIDER_DIRECT_WEBRTC
         } else if (providerType != PROVIDER_DIRECT_WEBRTC && providerType.isNotBlank()) {

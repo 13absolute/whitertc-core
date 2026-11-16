@@ -175,8 +175,8 @@ class WebRtcDirectProtocolTest {
     @Test
     fun testNoiseWithAadAuthentication() {
         val key = ByteArray(32) { (it * 7).toByte() }
-        val sessionA = NoiseTunnelSession(sendKeyBytes = key, recvKeyBytes = key, sessionIndex = 0x0A080002)
-        val sessionB = NoiseTunnelSession(sendKeyBytes = key, recvKeyBytes = key, sessionIndex = 0x0A080002)
+        val sessionA = NoiseTunnelSession.createClient(key, sessionIndex = 0x0A080002)
+        val sessionB = NoiseTunnelSession.createServer(key, sessionIndex = 0x0A080002)
 
         val buffer = BufferView.allocate(1024)
         val aadLen = 31
@@ -219,8 +219,8 @@ class WebRtcDirectProtocolTest {
         }
 
         // 2. Encrypt another packet and tamper with AAD on wire
-        val sessionA2 = NoiseTunnelSession(sendKeyBytes = key, recvKeyBytes = key, sessionIndex = 0x0A080002)
-        val sessionB2 = NoiseTunnelSession(sendKeyBytes = key, recvKeyBytes = key, sessionIndex = 0x0A080002)
+        val sessionA2 = NoiseTunnelSession.createClient(key, sessionIndex = 0x0A080002)
+        val sessionB2 = NoiseTunnelSession.createServer(key, sessionIndex = 0x0A080002)
 
         val cipherLen2 = sessionA2.encryptInPlace(
             buffer = buffer,

@@ -244,4 +244,50 @@ class CovertDtlsEngineTest {
         assertTrue(clientKeys.clientWriteSalt.contentEquals(serverKeys.clientWriteSalt), "clientWriteSalt must match")
         assertTrue(clientKeys.serverWriteSalt.contentEquals(serverKeys.serverWriteSalt), "serverWriteSalt must match")
     }
+
+    @Test
+    fun testFinishedTamperingFailsWithDecryptErrorAlert() {
+        val clientDtls = CovertDtlsEngine(isClient = true, portIndex = 2)
+        val serverDtls = CovertDtlsEngine(isClient = false, portIndex = 2)
+
+        clientDtls.onStunBindingValidated()
+        serverDtls.onStunBindingValidated()
+
+        val flight1 = clientDtls.onStunBindingValidated()!!
+        val flight2 = serverDtls.processInboundDtlsPacket(flight1, 0, flight1.size)!!
+        val flight3 = clientDtls.processInboundDtlsPacket(flight2, 0, flight2.size)!!
+
+        // Tamper with the last byte of Flight 3 (corrupting Finished ciphertext/tag)
+        val tamperedFlight3 = flight3.copyOf()
+        tamperedFlight3[tamperedFlight3.size - 1] = (tamperedFlight3[tamperedFlight3.size - 1].toInt() xor 0xFF).toByte()
+
+        // Server processes tampered Flight 3 -> must fail and return Fatal Alert decrypt_error (0x33)
+        val alertResp = serverDtls.processInboundDtlsPacket(tamperedFlight3, 0, tamperedFlight3.size)
+        assertNotNull(alertResp, "Server must respond with Alert record upon Finished verification failure")
+        assertEquals(CovertDtlsEngine.CONTENT_ALERT, alertResp[0])
+        assertEquals(CovertDtlsEngine.ALERT_LEVEL_FATAL, alertResp[13])
+        assertEquals(CovertDtlsEngine.ALERT_DESC_DECRYPT_ERROR, alertResp[14])
+        assertEquals(PortHandshakeState.FAILED, serverDtls.state.get())
+        assertTrue(serverDtls.failureReason?.contains("Finished") == true)
+
+        // Also verify Client rejects tampered Server Finished in Flight 4
+        val clientDtls2 = CovertDtlsEngine(isClient = true, portIndex = 4)
+        val serverDtls2 = CovertDtlsEngine(isClient = false, portIndex = 4)
+        clientDtls2.onStunBindingValidated()
+        serverDtls2.onStunBindingValidated()
+        val f1 = clientDtls2.onStunBindingValidated()!!
+        val f2 = serverDtls2.processInboundDtlsPacket(f1, 0, f1.size)!!
+        val f3 = clientDtls2.processInboundDtlsPacket(f2, 0, f2.size)!!
+        val f4 = serverDtls2.processInboundDtlsPacket(f3, 0, f3.size)!!
+
+        val tamperedFlight4 = f4.copyOf()
+        tamperedFlight4[tamperedFlight4.size - 1] = (tamperedFlight4[tamperedFlight4.size - 1].toInt() xor 0xFF).toByte()
+        val clientAlert = clientDtls2.processInboundDtlsPacket(tamperedFlight4, 0, tamperedFlight4.size)
+        assertNotNull(clientAlert, "Client must respond with Alert record upon Finished verification failure")
+        assertEquals(CovertDtlsEngine.CONTENT_ALERT, clientAlert[0])
+        assertEquals(CovertDtlsEngine.ALERT_LEVEL_FATAL, clientAlert[13])
+        assertEquals(CovertDtlsEngine.ALERT_DESC_DECRYPT_ERROR, clientAlert[14])
+        assertEquals(PortHandshakeState.FAILED, clientDtls2.state.get())
+        assertTrue(clientDtls2.failureReason?.contains("Finished") == true)
+    }
 }

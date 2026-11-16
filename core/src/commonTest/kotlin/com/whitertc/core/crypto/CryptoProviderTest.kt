@@ -134,4 +134,28 @@ class CryptoProviderTest {
         assertTrue(signature.size in 64..73, "ECDSA P-256 DER signature length typically 64..73 bytes, got ${signature.size}")
         assertEquals(0x30.toByte(), signature[0], "ECDSA signature must start with ASN.1 SEQUENCE (0x30)")
     }
+
+    @Test
+    fun testEcdhSharedSecretComputation() {
+        val alice = CryptoProvider.generateEcdsaP256KeyPair()
+        val bob = CryptoProvider.generateEcdsaP256KeyPair()
+
+        val secretAlice = CryptoProvider.computeEcdhSharedSecret(alice.privateKey, bob.publicPoint65)
+        val secretBob = CryptoProvider.computeEcdhSharedSecret(bob.privateKey, alice.publicPoint65)
+
+        assertEquals(32, secretAlice.size, "ECDH shared secret (affine X) must be exactly 32 bytes")
+        assertEquals(32, secretBob.size, "ECDH shared secret (affine X) must be exactly 32 bytes")
+        assertContentEquals(secretAlice, secretBob, "Alice and Bob ECDH shared secrets must match 100%")
+
+        val charlie = CryptoProvider.generateEcdsaP256KeyPair()
+        val secretCharlie = CryptoProvider.computeEcdhSharedSecret(charlie.privateKey, alice.publicPoint65)
+        var differs = false
+        for (i in 0 until 32) {
+            if (secretAlice[i] != secretCharlie[i]) {
+                differs = true
+                break
+            }
+        }
+        assertTrue(differs, "Different peers must yield different ECDH shared secrets")
+    }
 }

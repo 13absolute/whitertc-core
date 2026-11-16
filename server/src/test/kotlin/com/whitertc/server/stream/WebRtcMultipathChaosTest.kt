@@ -102,9 +102,8 @@ class WebRtcMultipathChaosTest {
         val clientDtlsEngines = Array(4) { CovertDtlsEngine(isClient = true, portIndex = it) }
         val clientRtcpEngines = arrayOfNulls<RtcpFeedbackEngine>(4)
         val clientMimic = WebRtcMimicFramer()
-        val clientNoise = NoiseTunnelSession(
-            sendKeyBytes = sharedSecret,
-            recvKeyBytes = sharedSecret,
+        val clientNoise = NoiseTunnelSession.createClient(
+            sharedSecret = sharedSecret,
             sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP
         )
         val eatScheduler = TurnMuxEatScheduler(initialChannelCount = 4)

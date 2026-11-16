@@ -1,5 +1,7 @@
 package com.whitertc.core.provider
 
+import com.whitertc.core.reliability.TransportProfileResolver
+import com.whitertc.core.reliability.TransportTier
 import com.whitertc.core.turn.ResolvedTurnSession
 
 /**
@@ -31,6 +33,16 @@ data class RelayPacingProfile(
             channelRateBps = 247_000.0,
             bucketCapacityBytes = 10_500.0,
             recommendedChannels = 24,
+            safetyGamma = 0.90
+        )
+
+        /**
+         * Balanced corporate/domestic TURN relay (SaluteJazz / Sber): 2.5 MB/s per subflow, 64 KB burst.
+         */
+        val BalancedTurn = RelayPacingProfile(
+            channelRateBps = 2_500_000.0,
+            bucketCapacityBytes = 65_536.0,
+            recommendedChannels = 8,
             safetyGamma = 0.90
         )
 
@@ -74,7 +86,8 @@ interface RelayProvider {
     val providerId: String
     val displayName: String
     val badgeLabel: String
-    val pacingProfile: RelayPacingProfile
+    val transportTier: TransportTier get() = TransportTier.TIER_CONSTRAINED
+    val pacingProfile: RelayPacingProfile get() = TransportProfileResolver.resolve(transportTier).toRelayPacingProfile()
     val probeEndpoints: List<ProbeTarget>
     val placeholderExample: String? get() = null
 

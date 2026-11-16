@@ -136,7 +136,7 @@ class SubscriptionService(
         logger.info("[BACKEND] Created user '{}' (id={}) with IP {} until {}, quota={}, subToken={}",
             name, userId, assignedIp, expiresAt, quotaBytes, token)
 
-        val link = buildWhiteLink(name, secretHex, assignedIp)
+        val link = buildWhiteLink(name, secretHex)
         return userDto to link
     }
 
@@ -257,8 +257,7 @@ class SubscriptionService(
                 .firstOrNull()
         } ?: return null
         val secret = sub[SubscriptionsTable.sharedSecretHex]
-        val ip = sub[SubscriptionsTable.tunnelIp]
-        val link = buildWhiteLink(user.name, secret, ip)
+        val link = buildWhiteLink(user.name, secret)
         return user to link
     }
 
@@ -515,7 +514,7 @@ class SubscriptionService(
             is DeviceResolution.LimitReached -> DeviceSubscriptionResult.Error(outcome.message)
             is DeviceResolution.Ready -> {
                 val profileName = outcome.userName
-                val link = buildWhiteLink(profileName, outcome.sharedSecretHex, outcome.tunnelIp)
+                val link = buildWhiteLink(profileName, outcome.sharedSecretHex)
                 val userDto = listUsers().firstOrNull { it.id == outcome.userId }
                     ?: error("User not found")
                 DeviceSubscriptionResult.Success(
@@ -551,7 +550,7 @@ class SubscriptionService(
                     cleanDeviceName, cleanDeviceId, outcome.userName, newIp)
 
                 val profileName = outcome.userName
-                val link = buildWhiteLink(profileName, newSecret, newIp)
+                val link = buildWhiteLink(profileName, newSecret)
                 val userDto = listUsers().firstOrNull { it.id == outcome.userId }
                     ?: error("User not found")
                 DeviceSubscriptionResult.Success(
@@ -659,7 +658,7 @@ class SubscriptionService(
         error("Exhausted tunnel IP address pool (10.8.0.0/16)")
     }
 
-    fun buildWhiteLink(name: String, secretHex: String, ip: String? = null): String {
+    fun buildWhiteLink(name: String, secretHex: String): String {
         val encodedName = URLEncoder.encode(name, "UTF-8")
         val portsParam = serverPorts.joinToString(",")
         return "white://$serverPublicHost:$serverPrimaryPort?ports=$portsParam&secret=$secretHex#$encodedName"

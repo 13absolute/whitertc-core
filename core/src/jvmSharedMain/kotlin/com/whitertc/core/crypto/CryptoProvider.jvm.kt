@@ -1,5 +1,7 @@
 package com.whitertc.core.crypto
 
+import java.math.BigInteger
+import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
@@ -7,9 +9,13 @@ import java.security.SecureRandom
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.zip.CRC32
 import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
@@ -206,6 +212,39 @@ actual object CryptoProvider {
         sig.initSign(priv, secureRandom)
         sig.update(data)
         return sig.sign()
+    }
+
+    private val ecParamSpec: ECParameterSpec by lazy {
+        val params = AlgorithmParameters.getInstance("EC")
+        params.init(ECGenParameterSpec("secp256r1"))
+        params.getParameterSpec(ECParameterSpec::class.java)
+    }
+
+    actual fun computeEcdhSharedSecret(privateKey: ByteArray, peerPublicPoint65: ByteArray): ByteArray {
+        require(peerPublicPoint65.size == 65 && peerPublicPoint65[0] == 0x04.toByte()) {
+            "Invalid peer EC public point: must be 65 bytes uncompressed"
+        }
+        val kf = KeyFactory.getInstance("EC")
+        val priv = kf.generatePrivate(PKCS8EncodedKeySpec(privateKey))
+
+        val x = BigInteger(1, peerPublicPoint65.copyOfRange(1, 33))
+        val y = BigInteger(1, peerPublicPoint65.copyOfRange(33, 65))
+        val point = ECPoint(x, y)
+        val pubSpec = ECPublicKeySpec(point, ecParamSpec)
+        val peerPub = kf.generatePublic(pubSpec)
+
+        val ka = KeyAgreement.getInstance("ECDH")
+        ka.init(priv)
+        ka.doPhase(peerPub, true)
+        val secret = ka.generateSecret()
+
+        return if (secret.size == 32) {
+            secret
+        } else if (secret.size > 32) {
+            secret.copyOfRange(secret.size - 32, secret.size)
+        } else {
+            ByteArray(32).apply { secret.copyInto(this, 32 - secret.size) }
+        }
     }
 
     actual fun sha256(data: ByteArray, offset: Int, length: Int): ByteArray {

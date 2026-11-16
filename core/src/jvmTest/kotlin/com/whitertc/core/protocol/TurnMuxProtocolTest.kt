@@ -70,8 +70,8 @@ class TurnMuxProtocolTest {
     @Test
     fun testNoiseWithTurnMuxFrameInPlaceRoundtrip() {
         val secret = ByteArray(32) { it.toByte() }
-        val senderSession = NoiseTunnelSession(secret, secret, sessionIndex = 1)
-        val receiverSession = NoiseTunnelSession(secret, secret, sessionIndex = 1)
+        val senderSession = NoiseTunnelSession.createClient(secret, sessionIndex = 1)
+        val receiverSession = NoiseTunnelSession.createServer(secret, sessionIndex = 1)
 
         val bufferHeadroom = 48
         val payloadLen = 100
@@ -272,5 +272,33 @@ class TurnMuxProtocolTest {
         assertEquals(0, chunk.chunkIndex)
         assertEquals(1, chunk.totalChunks)
         assertTrue(chunk.slicePayload.isNotEmpty())
+    }
+
+    @Test
+    fun testTurnMuxFrameInBandTransportTierSignaling() {
+        for (tier in TransportTier.entries) {
+            val flags = TurnMuxFrame.encodeFlags(tier = tier, flags = 0x55)
+            val extractedTier = TurnMuxFrame.extractTier(flags)
+            assertEquals(tier, extractedTier)
+
+            val buf = BufferView.allocate(32)
+            TurnMuxFrame.writeHeader(
+                buffer = buf,
+                offset = 0,
+                frameType = TurnMuxFrame.TYPE_L3_DATAGRAM,
+                pathId = 3,
+                timestamp100us = 1234.toShort(),
+                pathSeqNum = 999L,
+                streamOrFlowId = 42,
+                flagsOrReserved = flags,
+                seqOrOffset = 100L
+            )
+
+            val header = TurnMuxFrame.readHeader(buf, 0)
+            assertEquals(tier, header.transportTier)
+            assertEquals(3, header.pathId)
+            assertEquals(999L, header.pathSeqNum)
+            assertEquals(42, header.streamOrFlowId)
+        }
     }
 }

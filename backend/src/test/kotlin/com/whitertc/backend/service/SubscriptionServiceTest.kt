@@ -82,9 +82,8 @@ class SubscriptionServiceTest {
 
     @Test
     fun testBuildWhiteLinkNeverContainsInternalIp() {
-        val linkWithIp = service.buildWhiteLink("Bob", "secretHex123", "10.8.0.45")
+        val linkWithIp = service.buildWhiteLink("Bob", "secretHex123")
         assertFalse(linkWithIp.contains("ip="), "buildWhiteLink must never append ip parameter")
-        assertFalse(linkWithIp.contains("10.8.0.45"), "buildWhiteLink must never leak internal IP")
         assertEquals("white://192.168.1.50:3478?ports=3478,3479,3480&secret=secretHex123#Bob", linkWithIp)
     }
 

@@ -1,6 +1,5 @@
 package com.whitertc.core.turn
 
-import kotlinx.coroutines.coroutineScope
 import com.whitertc.core.provider.RelayProviderRegistry
 
 /**
@@ -14,12 +13,12 @@ object DefaultSignalingResolver : SignalingResolver {
         source: String,
         count: Int,
         onProgress: (resolvedCount: Int, total: Int, stage: String) -> Unit
-    ): List<ResolvedTurnSession> = coroutineScope {
+    ): List<ResolvedTurnSession> {
         val provider = RelayProviderRegistry.get(providerType)
             ?: RelayProviderRegistry.findProvider(source)
 
         if (provider != null) {
-            return@coroutineScope provider.resolve(
+            return provider.resolve(
                 source = source,
                 count = count,
                 onProgress = onProgress
@@ -28,7 +27,7 @@ object DefaultSignalingResolver : SignalingResolver {
 
         // Fallback for standard direct / empty sources
         if (source.isBlank() || source.equals("direct", ignoreCase = true)) {
-            return@coroutineScope listOf(
+            return listOf(
                 ResolvedTurnSession(
                     callId = "direct",
                     username = "",

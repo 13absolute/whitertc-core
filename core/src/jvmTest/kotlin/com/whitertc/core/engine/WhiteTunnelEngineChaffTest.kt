@@ -65,9 +65,8 @@ class WhiteTunnelEngineChaffTest {
         val secretBytes = sharedSecret.encodeToByteArray().copyOf(32)
 
         val serverDtls = CovertDtlsEngine(isClient = false, portIndex = 0)
-        val serverNoiseSession = NoiseTunnelSession(
-            sendKeyBytes = secretBytes,
-            recvKeyBytes = secretBytes,
+        val serverNoiseSession = NoiseTunnelSession.createServer(
+            sharedSecret = secretBytes,
             sessionIndex = 0x0A080002
         )
         val serverMimicFramer = WebRtcMimicFramer(

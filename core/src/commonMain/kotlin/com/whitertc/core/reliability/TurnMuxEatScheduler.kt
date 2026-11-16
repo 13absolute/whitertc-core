@@ -11,7 +11,6 @@ import com.whitertc.core.logging.WhiteLogger
 import com.whitertc.core.protocol.MediaTrackProfile
 import com.whitertc.core.protocol.NetworkFlowHash
 import com.whitertc.core.protocol.WebRtcPacingController
-import com.whitertc.core.provider.RelayPacingProfile
 import com.whitertc.core.time.monotonicNanos
 import com.whitertc.core.time.parkNanos
 
@@ -56,14 +55,15 @@ class TurnMuxEatScheduler(
         const val BULK_FLOW_THRESHOLD_BYTES = 131_072L // 128 KB
         const val CLUSTER_A_INDEX = 0
         const val CLUSTER_B_INDEX = 1
-        const val OWD_A_NS = 15_000_000L // 15 ms baseline OWD for Cluster A
-        const val OWD_B_NS = 60_000_000L // 60 ms baseline OWD for Cluster B
+        const val CLUSTER_DIVERGENCE_THRESHOLD_US = 20_000.0 // 20 ms OWD divergence threshold for dynamic clustering
+        const val CLUSTER_REBALANCE_INTERVAL_NS = 1_000_000_000L // 1.0 second rebalance period
         const val INTRA_CLUSTER_JITTER_NS = 3_000_000L // 3 ms max jitter within cluster
     }
 
     class RelayPathState(
         val pathId: Int,
         var active: Boolean = true,
+        var clusterId: Int = CLUSTER_A_INDEX,
         var policerRateBps: Double = DEFAULT_POLICER_RATE_BPS,
         var safetyGamma: Double = DEFAULT_SAFETY_GAMMA,
         var tokensBytes: Double = MAX_POLICER_BURST_BYTES, // Initial burst capacity (10.5 KB as in CSQTT)
@@ -113,7 +113,9 @@ class TurnMuxEatScheduler(
     private val pathLock = Any()
     private val flowLock = Any()
     private var paths: Array<RelayPathState> = Array(initialChannelCount.coerceIn(1, 32)) { id ->
-        RelayPathState(pathId = id)
+        val half = initialChannelCount / 2
+        val initialCluster = if (id < half) CLUSTER_A_INDEX else CLUSTER_B_INDEX
+        RelayPathState(pathId = id, clusterId = initialCluster)
     }
 
     // DIAG counters (Phase 0). Written under pathLock.
@@ -128,13 +130,14 @@ class TurnMuxEatScheduler(
     private var evictCounter = 0
     private var eatCursor = 0
     private val clusterCursors = IntArray(2)
+    private var lastClusterRebalanceNs: Long = 0L
 
     @Volatile
-    var currentProfile: TransportProfileConfig = TransportProfileResolver.StandardTurnProfile
+    var currentProfile: TransportProfileConfig = TransportProfileResolver.ConstrainedRelayProfile
         private set
 
     val isDirectWebRtc: Boolean
-        get() = currentProfile.mode == TransportMode.DIRECT_WEBRTC
+        get() = currentProfile.tier == TransportTier.TIER_DIRECT
 
     val directPacer = WebRtcPacingController(
         pacingRateBps = (DIRECT_POLICER_RATE_BPS * 8.0 * initialChannelCount.coerceIn(1, 32)).toLong(),
@@ -157,6 +160,7 @@ class TurnMuxEatScheduler(
                 p.tokensBytes = max(p.tokensBytes, profile.bucketCapacityBytes)
                 p.safetyGamma = profile.safetyGamma
             }
+            rebalanceClustersLocked(monotonicNanos())
             if (isDirectWebRtc) {
                 val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
                 directPacer.setPacingRateBps(totalRate)
@@ -165,30 +169,67 @@ class TurnMuxEatScheduler(
     }
 
     /**
-     * Applies a [RelayPacingProfile] to all multiplexed relay paths (backward-compatible).
+     * Dynamically partitions active relay channels into latency clusters based on live OWD telemetry.
+     * When profile disables clusters or latency divergence < 20ms, maintains a unified cluster.
      */
-    fun applyPacingProfile(profile: RelayPacingProfile) {
-        val mode = if (profile.channelRateBps >= DIRECT_POLICER_RATE_BPS) {
-            TransportMode.DIRECT_WEBRTC
-        } else {
-            TransportMode.STANDARD_TURN
+    fun rebalanceClusters(nowNs: Long = monotonicNanos()) {
+        synchronized(pathLock) {
+            rebalanceClustersLocked(nowNs)
         }
-        val base = TransportProfileResolver.resolve(mode)
-        applyProfile(
-            base.copy(
-                channelRateBps = profile.channelRateBps,
-                bucketCapacityBytes = profile.bucketCapacityBytes,
-                safetyGamma = profile.safetyGamma
-            )
-        )
+    }
+
+    private fun rebalanceClustersLocked(nowNs: Long) {
+        val count = paths.size
+        if (!currentProfile.useClusters || count < 16) {
+            for (p in paths) {
+                p.clusterId = CLUSTER_A_INDEX
+            }
+            lastClusterRebalanceNs = nowNs
+            return
+        }
+
+        val activePaths = paths.filter { it.active }
+        if (activePaths.size < 4) {
+            for (p in paths) {
+                p.clusterId = CLUSTER_A_INDEX
+            }
+            lastClusterRebalanceNs = nowNs
+            return
+        }
+
+        var minOwd = Double.POSITIVE_INFINITY
+        var maxOwd = Double.NEGATIVE_INFINITY
+        for (p in activePaths) {
+            val owd = p.smoothedOwdUs
+            if (owd < minOwd) minOwd = owd
+            if (owd > maxOwd) maxOwd = owd
+        }
+
+        val divergenceUs = maxOwd - minOwd
+        val half = count / 2
+        if (divergenceUs >= CLUSTER_DIVERGENCE_THRESHOLD_US) {
+            // Latency divergence >= 20ms (e.g. VK SPb vs Moscow or dual-WAN):
+            // Split paths dynamically by median latency into Fast (Cluster A) and Slow (Cluster B)
+            val splitOwd = (minOwd + maxOwd) / 2.0
+            for (p in paths) {
+                p.clusterId = if (p.smoothedOwdUs < splitOwd) CLUSTER_A_INDEX else CLUSTER_B_INDEX
+            }
+        } else {
+            // When profile explicitly enables clustering for large topology (count >= 16)
+            // and latencies are uniform/unmeasured, partition by symmetric halves
+            for (p in paths) {
+                p.clusterId = if (p.pathId < half) CLUSTER_A_INDEX else CLUSTER_B_INDEX
+            }
+        }
+        lastClusterRebalanceNs = nowNs
     }
 
     /**
      * Toggles between rate-limited relay mode and Direct WebRTC mode (unthrottled / high-capacity).
      */
     fun setDirectWebRtcMode(enabled: Boolean) {
-        val mode = if (enabled) TransportMode.DIRECT_WEBRTC else TransportMode.STANDARD_TURN
-        applyProfile(TransportProfileResolver.resolve(mode))
+        val tier = if (enabled) TransportTier.TIER_DIRECT else TransportTier.TIER_CONSTRAINED
+        applyProfile(TransportProfileResolver.resolve(tier))
     }
 
     /**
@@ -215,6 +256,7 @@ class TurnMuxEatScheduler(
                 eatCursor = 0
                 clusterCursors[0] = 0
                 clusterCursors[1] = 0
+                rebalanceClustersLocked(monotonicNanos())
                 changed = true
                 if (isDirectWebRtc) {
                     val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
@@ -441,11 +483,10 @@ class TurnMuxEatScheduler(
     }
 
     fun getClusterForPath(pathId: Int): Int {
-        val half = channelCount / 2
-        return if (pathId < half) CLUSTER_A_INDEX else CLUSTER_B_INDEX
+        synchronized(pathLock) {
+            return paths.getOrNull(pathId)?.clusterId ?: CLUSTER_A_INDEX
+        }
     }
-
-
 
     /**
      * Selects the path with token budget prioritization matching CSQTT and WebRTC Track-Awareness.
@@ -503,43 +544,46 @@ class TurnMuxEatScheduler(
                         return p
                     }
                 }
-            } else if (targetCluster != null && count >= 16) {
-                // Two-Tier Cluster-Aware Selection for TURN Aggregation
-                val half = count / 2
-                val startIdx = if (targetCluster == CLUSTER_A_INDEX) 0 else half
-                val endIdx = if (targetCluster == CLUSTER_A_INDEX) half else count
-                val clusterSize = endIdx - startIdx
-                val clusterCursor = clusterCursors[targetCluster].coerceIn(0, clusterSize - 1)
+            } else if (targetCluster != null && count >= 2) {
+                // Dynamic Cluster-Aware Selection for TURN Aggregation
+                val clusterCursor = clusterCursors.getOrElse(targetCluster) { 0 }
                 val requiredTokens = (pktLenBytes + TURN_WIRE_OVERHEAD).toDouble()
 
                 // Pass 1: find channel in targetCluster covering requiredTokens via balanced round-robin cycling
-                for (offset in 0 until clusterSize) {
-                    val idx = startIdx + ((clusterCursor + offset) % clusterSize)
+                for (offset in 0 until count) {
+                    val idx = (clusterCursor + offset) % count
                     val p = paths[idx]
-                    if (!p.active) continue
+                    if (!p.active || p.clusterId != targetCluster) continue
                     refillTokens(p, nowNs)
                     if (p.tokensBytes >= requiredTokens) {
-                        clusterCursors[targetCluster] = (idx - startIdx + 1) % clusterSize
+                        if (targetCluster in clusterCursors.indices) {
+                            clusterCursors[targetCluster] = (idx + 1) % count
+                        }
                         return p
                     }
                 }
 
                 // Pass 2: if all channels in targetCluster are temporarily below requiredTokens,
                 // pick channel with highest token balance (least deficit) without blocking other clusters
-                var bestCandidateIdx = startIdx
+                var bestCandidate: RelayPathState? = null
                 var maxTokens = Double.NEGATIVE_INFINITY
-                for (offset in 0 until clusterSize) {
-                    val idx = startIdx + ((clusterCursor + offset) % clusterSize)
+                for (offset in 0 until count) {
+                    val idx = (clusterCursor + offset) % count
                     val p = paths[idx]
-                    if (!p.active) continue
+                    if (!p.active || p.clusterId != targetCluster) continue
                     refillTokens(p, nowNs)
                     if (p.tokensBytes > maxTokens) {
                         maxTokens = p.tokensBytes
-                        bestCandidateIdx = idx
+                        bestCandidate = p
                     }
                 }
-                clusterCursors[targetCluster] = (bestCandidateIdx - startIdx + 1) % clusterSize
-                return paths[bestCandidateIdx]
+                if (bestCandidate != null) {
+                    if (targetCluster in clusterCursors.indices) {
+                        clusterCursors[targetCluster] = (bestCandidate.pathId + 1) % count
+                    }
+                    return bestCandidate
+                }
+                return paths[start]
             } else {
                 // Standard multipath mode (TURN aggregation): pick path with earliest arrival time (EAT)
                 val requiredTokens = (pktLenBytes + TURN_WIRE_OVERHEAD).toDouble()
@@ -733,6 +777,10 @@ class TurnMuxEatScheduler(
                 )
             }
 
+            if ((nowNs - lastClusterRebalanceNs) > CLUSTER_REBALANCE_INTERVAL_NS) {
+                rebalanceClusters(nowNs)
+            }
+
             val useClusters = currentProfile.useClusters && paths.size >= 16
             val targetCluster = if (!useClusters) {
                 null
@@ -741,7 +789,7 @@ class TurnMuxEatScheduler(
                 // An assigned flow (both forward data and reverse ACKs) strictly stays on its cluster!
                 flow.assignedCluster
             } else if (isUdp && !flow.isBulkFlow) {
-                // Low-latency interactive traffic (gaming UDP, VoIP, DNS) strictly routes to fast Cluster A (15ms OWD)
+                // Low-latency interactive traffic (gaming UDP, VoIP, DNS) strictly routes to fast Cluster A
                 CLUSTER_A_INDEX
             } else {
                 // Count active flows across clusters to balance parallel streams 50/50
@@ -788,7 +836,7 @@ class TurnMuxEatScheduler(
                 MediaTrackProfile.forPortIndex(currentAssignedPath.pathId).isVideoVp8
             val canStayPinned = pathSendable && isSameCluster && (isSticky || hasBurstLeft) && pinnedTokensCover && !isPinnedAudioRateLimited && !isSuboptimalTrack
 
-            val targetPath = if (canStayPinned && currentAssignedPath != null) {
+            val targetPath = if (canStayPinned) {
                 flow.burstLeft -= pktLenBytes
                 flowletPinnedSends++
                 currentAssignedPath

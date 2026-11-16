@@ -22,6 +22,7 @@ import com.whitertc.core.connectivity.NetworkConnectivityProber
 import com.whitertc.core.engine.TunnelStats
 import com.whitertc.core.engine.TunnelStatus
 import com.whitertc.core.engine.WhiteTunnelEngine
+import com.whitertc.core.provider.RelayProviderRegistry
 import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.transport.UdpSocketFactory
 import com.whitertc.core.transport.defaultUdpSocketFactory
@@ -126,10 +127,12 @@ private class WhiteRtcClientImpl(
 
             // 1. Resolve fast-start signaling session upfront ONLY if explicitly in TURN mode and none provided
             val shouldResolveUpfront = effectiveConfig.connectionMode.equals(WhiteRtcConfig.MODE_TURN, ignoreCase = true)
+            val registeredProvider = RelayProviderRegistry.get(effectiveConfig.providerType)
+            val canResolveRelay = effectiveConfig.providerType != WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC &&
+                (effectiveConfig.signalingSource.isNotBlank() || (registeredProvider != null && registeredProvider.canHandle(effectiveConfig.signalingSource)))
             if (shouldResolveUpfront &&
                 resolvedSessions.isEmpty() &&
-                effectiveConfig.providerType != WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC &&
-                effectiveConfig.signalingSource.isNotBlank()
+                canResolveRelay
             ) {
                 _status.value = TunnelStatus.Connecting("Authenticating with ${effectiveConfig.providerType}...")
                 resolvedSessions = signalingResolver.resolve(
@@ -144,7 +147,7 @@ private class WhiteRtcClientImpl(
 
             // 2. MTU negotiation & clamping
             val isDirectWebRtc = effectiveConfig.providerType == WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC ||
-                (resolvedSessions.isEmpty() && effectiveConfig.signalingSource.isBlank())
+                (resolvedSessions.isEmpty() && !canResolveRelay)
             val effectiveMtu = if (isDirectWebRtc) {
                 minOf(effectiveConfig.mtu, WebRtcMimicFramer.RECOMMENDED_TUN_MTU)
             } else {

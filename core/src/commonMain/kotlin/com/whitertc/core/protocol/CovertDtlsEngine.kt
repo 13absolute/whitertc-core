@@ -10,6 +10,7 @@ import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.concurrency.synchronized
 import com.whitertc.core.crypto.CryptoProvider
 import com.whitertc.core.crypto.EcdsaP256KeyPair
+import com.whitertc.core.crypto.constantTimeEquals
 import com.whitertc.core.reliability.AtomicCounter
 import com.whitertc.core.reliability.AtomicState
 
@@ -104,6 +105,9 @@ class CovertDtlsEngine(
     private val certKeyPair: EcdsaP256KeyPair = CryptoProvider.generateEcdsaP256KeyPair()
     private val ecdheKeyPair: EcdsaP256KeyPair = CryptoProvider.generateEcdsaP256KeyPair()
     private val localCertDer: ByteArray = buildWebRtcSelfSignedCertDer(certKeyPair)
+    private var peerEcdhePublicPoint: ByteArray? = null
+    @Volatile
+    private var masterSecret: ByteArray? = null
 
     // Transcript buffer of all Handshake messages (excluding 13B DTLS record headers)
     private val handshakeTranscript = ByteAccumulator(2048)
@@ -134,6 +138,7 @@ class CovertDtlsEngine(
         const val ALERT_LEVEL_FATAL: Byte = 0x02
         const val ALERT_DESC_CLOSE_NOTIFY: Byte = 0x00
         const val ALERT_DESC_HANDSHAKE_FAILURE: Byte = 0x28
+        const val ALERT_DESC_DECRYPT_ERROR: Byte = 0x33
         const val ALERT_DESC_INTERNAL_ERROR: Byte = 0x50
 
         // DTLS Versions
@@ -468,12 +473,35 @@ class CovertDtlsEngine(
                                 }
                             }
                         }
+                        HS_SERVER_KEY_EXCHANGE -> {
+                            if (isClient && recLen >= 12 + 4 + 65) {
+                                val pointLen = buf[recPayloadOffset + 15].toInt() and 0xFF
+                                if (pointLen == 65) {
+                                    peerEcdhePublicPoint = buf.copyOfRange(recPayloadOffset + 16, recPayloadOffset + 16 + 65)
+                                }
+                            }
+                        }
+                        HS_CLIENT_KEY_EXCHANGE -> {
+                            if (!isClient && recLen >= 12 + 1 + 65) {
+                                val pointLen = buf[recPayloadOffset + 12].toInt() and 0xFF
+                                if (pointLen == 65) {
+                                    peerEcdhePublicPoint = buf.copyOfRange(recPayloadOffset + 13, recPayloadOffset + 13 + 65)
+                                }
+                            }
+                        }
                         HS_SERVER_HELLO_DONE -> {
                             if (isClient) receivedServerHelloDone = true
                         }
                     }
                 } else if (contentType == CONTENT_HANDSHAKE && epoch == 1 && recLen >= 28) {
-                    // Encrypted Epoch 1 Finished record
+                    val valid = processInboundFinishedRecord(buf, recPayloadOffset, recLen)
+                    if (!valid) {
+                        return buildAlertRecord(
+                            level = ALERT_LEVEL_FATAL,
+                            description = ALERT_DESC_DECRYPT_ERROR,
+                            reason = "DTLS Finished record verification failed (RFC 5246 decrypt_error)"
+                        )
+                    }
                     receivedFinished = true
                 }
                 pos += 13 + recLen
@@ -708,18 +736,38 @@ class CovertDtlsEngine(
     }
 
     /**
-     * Builds an authentic 48-byte AES-128-GCM Epoch 1 Finished record payload:
+     * Computes or returns the cached 48-byte TLS 1.2 master_secret (RFC 5246 §8.1).
+     */
+    private fun getOrComputeMasterSecret(): ByteArray {
+        masterSecret?.let { return it }
+        val peerKey = peerEcdhePublicPoint
+            ?: throw IllegalStateException("Peer ECDHE public key is missing during master_secret derivation")
+        val preMasterSecret = CryptoProvider.computeEcdhSharedSecret(ecdheKeyPair.privateKey, peerKey)
+        val masterSecretSeed = "master secret".encodeToByteArray() + clientRandom + serverRandom
+        val ms = tls12PrfSha256(preMasterSecret, masterSecretSeed, 48)
+        masterSecret = ms
+        return ms
+    }
+
+    /**
+     * Builds an authentic 48-byte AES-128-GCM Epoch 1 Finished record payload (RFC 5246 §7.4.9):
      * 8B explicit GCM nonce + 24B encrypted Finished (12B Handshake Header + 12B verify_data) + 16B GCM tag.
      */
     private fun buildEncryptedFinishedRecord(msgSeq: Int): ByteArray {
+        val label = if (isClient) "client finished" else "server finished"
         val transcriptHash = CryptoProvider.sha256(handshakeTranscript.toByteArray())
+        val ms = getOrComputeMasterSecret()
+        val verifyData = tls12PrfSha256(ms, label.encodeToByteArray() + transcriptHash, 12)
+
         val plainFinished = ByteArray(24)
         plainFinished[0] = HS_FINISHED
         putUint24(plainFinished, 1, 12) // verify_data length = 12 bytes
         putShort(plainFinished, 4, msgSeq.toShort())
         putUint24(plainFinished, 6, 0)
         putUint24(plainFinished, 9, 12)
-        transcriptHash.copyInto(plainFinished, 12, 0, 12)
+        verifyData.copyInto(plainFinished, 12, 0, 12)
+
+        handshakeTranscript.write(plainFinished)
 
         val seqNum = epoch1OutSeq.getAndIncrement()
         val explicitNonce = ByteArray(8)
@@ -762,13 +810,79 @@ class CovertDtlsEngine(
     }
 
     /**
+     * Decrypts and validates an Epoch 1 Finished handshake record per RFC 5246 §7.4.9.
+     * Returns true if valid, false if decryption or verify_data validation fails.
+     */
+    private fun processInboundFinishedRecord(buf: ByteArray, recPayloadOffset: Int, recLen: Int): Boolean {
+        if (recLen < 48) return false
+
+        val explicitNonce = ByteArray(8)
+        buf.copyInto(explicitNonce, 0, recPayloadOffset, recPayloadOffset + 8)
+
+        val gcmKey = ByteArray(16)
+        val gcmIv = ByteArray(12)
+        clientRandom.copyInto(gcmKey, 0, 0, 16)
+        serverRandom.copyInto(gcmIv, 0, 0, 4)
+        explicitNonce.copyInto(gcmIv, 4, 0, 8)
+
+        val plainLen = recLen - 8 - 16
+        val aad = ByteArray(13)
+        explicitNonce.copyInto(aad, 0, 0, 8)
+        aad[8] = CONTENT_HANDSHAKE
+        putShort(aad, 9, VERSION_DTLS_1_2)
+        putShort(aad, 11, plainLen.toShort())
+
+        val cipherOffset = recPayloadOffset + 8
+        val cipherLen = recLen - 8
+        val plainFinished = try {
+            CryptoProvider.aes128GcmDecrypt(
+                key = gcmKey,
+                iv = gcmIv,
+                ciphertextAndTag = buf,
+                offset = cipherOffset,
+                length = cipherLen,
+                aad = aad
+            )
+        } catch (_: Exception) {
+            return false
+        }
+
+        if (plainFinished.size != 24 || plainFinished[0] != HS_FINISHED) {
+            return false
+        }
+        val verifyDataLen = getUint24(plainFinished, 1)
+        if (verifyDataLen != 12) {
+            return false
+        }
+
+        val expectedLabel = if (isClient) "server finished" else "client finished"
+        val expectedTranscriptHash = CryptoProvider.sha256(handshakeTranscript.toByteArray())
+        val ms = getOrComputeMasterSecret()
+        val expectedVerifyData = tls12PrfSha256(
+            secret = ms,
+            seed = expectedLabel.encodeToByteArray() + expectedTranscriptHash,
+            outLen = 12
+        )
+
+        val receivedVerifyData = plainFinished.copyOfRange(12, 24)
+        if (!constantTimeEquals(receivedVerifyData, expectedVerifyData)) {
+            return false
+        }
+
+        handshakeTranscript.write(plainFinished)
+        return true
+    }
+
+    /**
      * Derives RFC 5764 / RFC 5705 ("EXTRACTOR-dtls_srtp") keying material and transitions
      * the port to SRTP_ACTIVE so the DTLS record layer is permanently bypassed for data.
+     * Computes RFC 8422 ECDH (secp256r1) pre_master_secret, derives TLS 1.2 master_secret (RFC 5246),
+     * and extracts 56 bytes of DTLS-SRTP keying material via the RFC 5705 exporter function.
      */
     private fun finalizeAndTransitionToSrtp() {
-        val transcriptHash = CryptoProvider.sha256(handshakeTranscript.toByteArray())
-        val seed = "EXTRACTOR-dtls_srtp".encodeToByteArray() + clientRandom + serverRandom
-        val prfBlock = tls12PrfSha256(transcriptHash, seed, 56) // 2*16B keys + 2*12B salts = 56 bytes
+        val ms = getOrComputeMasterSecret()
+        val ekmSeed = "EXTRACTOR-dtls_srtp".encodeToByteArray() + clientRandom + serverRandom
+        val prfBlock = tls12PrfSha256(ms, ekmSeed, 56) // 2*16B keys + 2*12B salts = 56 bytes
 
         exportedKeys = DtlsSrtpExportKeys(
             clientWriteKey = prfBlock.copyOfRange(0, 16),
@@ -819,6 +933,11 @@ class CovertDtlsEngine(
         return rec
     }
 
+    private fun getUint24(src: ByteArray, offset: Int): Int =
+        ((src[offset].toInt() and 0xFF) shl 16) or
+        ((src[offset + 1].toInt() and 0xFF) shl 8) or
+        (src[offset + 2].toInt() and 0xFF)
+
     private fun putUint24(dst: ByteArray, offset: Int, v: Int) {
         dst[offset] = ((v ushr 16) and 0xFF).toByte()
         dst[offset + 1] = ((v ushr 8) and 0xFF).toByte()
@@ -849,9 +968,10 @@ class CovertDtlsEngine(
     fun buildAlertRecord(
         level: Byte = ALERT_LEVEL_FATAL,
         description: Byte = ALERT_DESC_HANDSHAKE_FAILURE,
-        epoch: Int = 0
+        epoch: Int = 0,
+        reason: String? = null
     ): ByteArray {
-        this.failureReason = "Alert level=$level description=$description epoch=$epoch"
+        this.failureReason = reason ?: "Alert level=$level description=$description epoch=$epoch"
         state.set(PortHandshakeState.FAILED)
         val alertPayload = byteArrayOf(level, description)
         val seq = if (epoch == 0) epoch0OutSeq.getAndIncrement() else epoch1OutSeq.getAndIncrement()

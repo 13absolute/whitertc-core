@@ -5,6 +5,35 @@ import com.whitertc.core.concurrency.synchronized
 import com.whitertc.core.reliability.AtomicCounter
 
 /**
+ * Role of the tunnel endpoint, determining direction of packet encryption and Nonce space.
+ */
+enum class TunnelRole {
+    CLIENT,
+    SERVER
+}
+
+/**
+ * Unidirectional AEAD keys derived via HKDF-SHA256 (RFC 5869) from pre-shared secret.
+ */
+data class DerivedTunnelKeys(
+    val clientWriteKey: ByteArray,
+    val serverWriteKey: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is DerivedTunnelKeys) return false
+        return clientWriteKey.contentEquals(other.clientWriteKey) &&
+                serverWriteKey.contentEquals(other.serverWriteKey)
+    }
+
+    override fun hashCode(): Int {
+        var result = clientWriteKey.contentHashCode()
+        result = 31 * result + serverWriteKey.contentHashCode()
+        return result
+    }
+}
+
+/**
  * End-to-End Cryptographic Container for the VPN tunnel:
  * ChaCha20-Poly1305 AEAD with in-place buffer mutation
  * and a 65,536-packet Anti-Replay sliding window (RFC 6479).
@@ -13,12 +42,19 @@ import com.whitertc.core.reliability.AtomicCounter
 class NoiseTunnelSession(
     sendKeyBytes: ByteArray,
     recvKeyBytes: ByteArray,
-    val sessionIndex: Int
+    val sessionIndex: Int,
+    val role: TunnelRole = TunnelRole.CLIENT
 ) {
     private val sendCipher = CryptoProvider.createAeadCipher(sendKeyBytes)
     private val recvCipher = CryptoProvider.createAeadCipher(recvKeyBytes)
     private val sendCounter = AtomicCounter(0L)
     private val lock = Any()
+
+    // 12-byte nonce direction separation (RFC 8439):
+    // Uplink (Client -> Server): 0x00
+    // Downlink (Server -> Client): 0x80
+    private val sendNonceByte: Byte = if (role == TunnelRole.CLIENT) 0x00 else 0x80.toByte()
+    private val recvNonceByte: Byte = if (role == TunnelRole.CLIENT) 0x80.toByte() else 0x00
 
     // Anti-Replay bitmap for 65,536 packets (1024 words * 64 bits = 8 KB RAM)
     // Ensures large multi-channel skew (>30s) across parallel TURN paths is not falsely dropped
@@ -47,6 +83,57 @@ class NoiseTunnelSession(
         const val REPLAY_WINDOW_WORDS = 1024 // 1024 * 64 = 65,536 packets
         const val REPLAY_WINDOW_SIZE = REPLAY_WINDOW_WORDS * 64
         const val REPLAY_WINDOW_MASK = (REPLAY_WINDOW_WORDS - 1).toLong()
+
+        const val INFO_CLIENT_TO_SERVER = "whitertc client to server key"
+        const val INFO_SERVER_TO_CLIENT = "whitertc server to client key"
+
+        /**
+         * Derives unidirectional AEAD keys for client and server from [sharedSecret] via HKDF-SHA256 (RFC 5869).
+         */
+        fun deriveKeys(sharedSecret: ByteArray, salt: ByteArray? = null): DerivedTunnelKeys {
+            val prk = Hkdf.extract(ikm = sharedSecret, salt = salt)
+            val clientKey = Hkdf.expand(prk = prk, info = INFO_CLIENT_TO_SERVER.encodeToByteArray(), length = 32)
+            val serverKey = Hkdf.expand(prk = prk, info = INFO_SERVER_TO_CLIENT.encodeToByteArray(), length = 32)
+            return DerivedTunnelKeys(clientWriteKey = clientKey, serverWriteKey = serverKey)
+        }
+
+        /**
+         * Constructs a client-side [NoiseTunnelSession]:
+         * - Sends (uplink) using [DerivedTunnelKeys.clientWriteKey] with Nonce MSB = 0x00
+         * - Receives (downlink) using [DerivedTunnelKeys.serverWriteKey] with Nonce MSB = 0x80
+         */
+        fun createClient(
+            sharedSecret: ByteArray,
+            sessionIndex: Int,
+            salt: ByteArray? = null
+        ): NoiseTunnelSession {
+            val keys = deriveKeys(sharedSecret, salt)
+            return NoiseTunnelSession(
+                sendKeyBytes = keys.clientWriteKey,
+                recvKeyBytes = keys.serverWriteKey,
+                sessionIndex = sessionIndex,
+                role = TunnelRole.CLIENT
+            )
+        }
+
+        /**
+         * Constructs a server-side [NoiseTunnelSession]:
+         * - Sends (downlink) using [DerivedTunnelKeys.serverWriteKey] with Nonce MSB = 0x80
+         * - Receives (uplink) using [DerivedTunnelKeys.clientWriteKey] with Nonce MSB = 0x00
+         */
+        fun createServer(
+            sharedSecret: ByteArray,
+            sessionIndex: Int,
+            salt: ByteArray? = null
+        ): NoiseTunnelSession {
+            val keys = deriveKeys(sharedSecret, salt)
+            return NoiseTunnelSession(
+                sendKeyBytes = keys.serverWriteKey,
+                recvKeyBytes = keys.clientWriteKey,
+                sessionIndex = sessionIndex,
+                role = TunnelRole.SERVER
+            )
+        }
     }
 
     /**
@@ -71,8 +158,11 @@ class NoiseTunnelSession(
         val counter = sendCounter.getAndIncrement()
         val nonce = ByteArray(12)
 
-        // 12-byte nonce: first 4 bytes = 0, bytes 4..11 = 64-bit Little-Endian counter
-        nonce[0] = 0; nonce[1] = 0; nonce[2] = 0; nonce[3] = 0
+        // 12-byte nonce (RFC 8439):
+        // byte 0 = direction indicator (0x00 = uplink/client, 0x80 = downlink/server)
+        // bytes 1..3 = reserved (0)
+        // bytes 4..11 = 64-bit Little-Endian counter
+        nonce[0] = sendNonceByte
         for (i in 0..7) {
             nonce[4 + i] = ((counter ushr (i * 8)) and 0xFF).toByte()
         }
@@ -125,7 +215,7 @@ class NoiseTunnelSession(
         }
 
         val nonce = ByteArray(12)
-        nonce[0] = 0; nonce[1] = 0; nonce[2] = 0; nonce[3] = 0
+        nonce[0] = recvNonceByte
         for (i in 0..7) {
             nonce[4 + i] = ((counter ushr (i * 8)) and 0xFF).toByte()
         }

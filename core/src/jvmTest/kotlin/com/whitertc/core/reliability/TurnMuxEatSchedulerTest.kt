@@ -468,5 +468,37 @@ class TurnMuxEatSchedulerTest {
             "Pure TCP ACK must be pinned symmetrically to Cluster B (got pathId=${ackDecision.pathId})"
         )
     }
+
+    @Test
+    fun testDynamicClusterRebalancingByOwdDivergence() {
+        val scheduler = TurnMuxEatScheduler(initialChannelCount = 16)
+
+        // Case 1: Single unified pool for Balanced profile (SaluteJazz / Coturn)
+        scheduler.applyProfile(TransportProfileResolver.BalancedRelayProfile)
+        for (i in 0 until 16) {
+            val p = scheduler.getPathState(i)!!
+            p.smoothedOwdUs = 25_000.0 + (i * 500.0)
+        }
+        scheduler.rebalanceClusters(nowNs = 10_000_000_000L)
+        for (i in 0 until 16) {
+            assertEquals(TurnMuxEatScheduler.CLUSTER_A_INDEX, scheduler.getClusterForPath(i), "Balanced profile must keep all channels in unified pool")
+        }
+
+        // Case 2: Divergent latency under Constrained profile (8 paths at 60ms, 8 paths at 15ms)
+        scheduler.applyProfile(TransportProfileResolver.ConstrainedRelayProfile)
+        for (i in 0 until 8) {
+            scheduler.getPathState(i)!!.smoothedOwdUs = 60_000.0
+        }
+        for (i in 8 until 16) {
+            scheduler.getPathState(i)!!.smoothedOwdUs = 15_000.0
+        }
+        scheduler.rebalanceClusters(nowNs = 12_000_000_000L)
+        for (i in 0 until 8) {
+            assertEquals(TurnMuxEatScheduler.CLUSTER_B_INDEX, scheduler.getClusterForPath(i), "60ms paths must be classified as Slow Cluster B")
+        }
+        for (i in 8 until 16) {
+            assertEquals(TurnMuxEatScheduler.CLUSTER_A_INDEX, scheduler.getClusterForPath(i), "15ms paths must be classified as Fast Cluster A")
+        }
+    }
 }
 

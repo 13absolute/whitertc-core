@@ -130,6 +130,12 @@ expect object CryptoProvider {
     fun signSha256Ecdsa(privateKey: ByteArray, data: ByteArray): ByteArray
 
     /**
+     * Computes the 32-byte ECDH shared secret (affine X-coordinate) using NIST P-256 (secp256r1)
+     * from local [privateKey] and peer's 65-byte uncompressed public EC point [peerPublicPoint65].
+     */
+    fun computeEcdhSharedSecret(privateKey: ByteArray, peerPublicPoint65: ByteArray): ByteArray
+
+    /**
      * Calculates SHA-256 hash of [data].
      */
     fun sha256(data: ByteArray, offset: Int = 0, length: Int = data.size): ByteArray

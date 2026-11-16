@@ -189,12 +189,11 @@ class ProtocolIntegrationTest {
 
     @Test
     fun testNoiseTunnelSessionEncryption() {
-        val sendKey = ByteArray(32) { (it + 1).toByte() }
-        val recvKey = ByteArray(32) { (it + 5).toByte() }
+        val secret = ByteArray(32) { (it + 1).toByte() }
 
-        // Client and Server have reciprocal keys
-        val clientSession = NoiseTunnelSession(sendKeyBytes = sendKey, recvKeyBytes = recvKey, sessionIndex = 1)
-        val serverSession = NoiseTunnelSession(sendKeyBytes = recvKey, recvKeyBytes = sendKey, sessionIndex = 2)
+        // Client and Server have reciprocal keys derived via HKDF and disjoint nonce directions
+        val clientSession = NoiseTunnelSession.createClient(sharedSecret = secret, sessionIndex = 1)
+        val serverSession = NoiseTunnelSession.createServer(sharedSecret = secret, sessionIndex = 2)
 
         val plaintext = "Hello WebRTC WhiteRtc Secure Tunnel!".encodeToByteArray()
         val buffer = BufferView.allocate(512)
@@ -202,11 +201,10 @@ class ProtocolIntegrationTest {
             buffer.put(64 + i, plaintext[i])
         }
 
-        // Encrypt on client
+        // 1. Uplink: Encrypt on client, Decrypt on server
         val encryptedLen = clientSession.encryptInPlace(buffer, payloadOffset = 64, payloadLen = plaintext.size)
         val encryptedOffset = 64 - NoiseTunnelSession.HEADER_SIZE
 
-        // Decrypt on server
         val decryptedLen = serverSession.decryptInPlace(buffer, frameOffset = encryptedOffset, frameLen = encryptedLen)
         assertEquals(plaintext.size, decryptedLen)
 
@@ -221,15 +219,34 @@ class ProtocolIntegrationTest {
         // Test Replay attack: decrypting the exact same counter again must fail!
         val replayAttempt = serverSession.decryptInPlace(buffer, frameOffset = encryptedOffset, frameLen = encryptedLen)
         assertEquals(NoiseTunnelSession.ERR_REPLAY, replayAttempt)
+
+        // 2. Downlink: Encrypt on server, Decrypt on client
+        val serverPlaintext = "Server to Client Downlink Response".encodeToByteArray()
+        for (i in serverPlaintext.indices) {
+            buffer.put(64 + i, serverPlaintext[i])
+        }
+        val serverEncLen = serverSession.encryptInPlace(buffer, payloadOffset = 64, payloadLen = serverPlaintext.size)
+        val clientDecLen = clientSession.decryptInPlace(buffer, frameOffset = encryptedOffset, frameLen = serverEncLen)
+        assertEquals(serverPlaintext.size, clientDecLen)
+        val serverDecBytes = ByteArray(clientDecLen)
+        for (i in 0 until clientDecLen) {
+            serverDecBytes[i] = buffer.get(plainOffset + i)
+        }
+        assertEquals(String(serverPlaintext), String(serverDecBytes))
+
+        // 3. Cross-direction attack test:
+        // A fresh server session receiving downlink packet as uplink fails authentication due to mismatched key/nonce direction
+        val freshServerSession = NoiseTunnelSession.createServer(sharedSecret = secret, sessionIndex = 2)
+        val crossAttempt = freshServerSession.decryptInPlace(buffer, frameOffset = encryptedOffset, frameLen = serverEncLen)
+        assertEquals(NoiseTunnelSession.ERR_CIPHER, crossAttempt, "Server must reject downlink ciphertext sent as uplink")
     }
 
     @Test
     fun testNoiseTunnelSessionReconnectResync() {
-        val sendKey = ByteArray(32) { (it + 1).toByte() }
-        val recvKey = ByteArray(32) { (it + 5).toByte() }
+        val secret = ByteArray(32) { (it + 1).toByte() }
 
-        var clientSession = NoiseTunnelSession(sendKeyBytes = sendKey, recvKeyBytes = recvKey, sessionIndex = 1)
-        val serverSession = NoiseTunnelSession(sendKeyBytes = recvKey, recvKeyBytes = sendKey, sessionIndex = 2)
+        var clientSession = NoiseTunnelSession.createClient(sharedSecret = secret, sessionIndex = 1)
+        val serverSession = NoiseTunnelSession.createServer(sharedSecret = secret, sessionIndex = 2)
 
         val plaintext = "Packet payload test".encodeToByteArray()
         val buffer = BufferView.allocate(512)
@@ -245,7 +262,7 @@ class ProtocolIntegrationTest {
         }
 
         // Client app restarts and creates a brand-new session with counter starting at 0
-        clientSession = NoiseTunnelSession(sendKeyBytes = sendKey, recvKeyBytes = recvKey, sessionIndex = 1)
+        clientSession = NoiseTunnelSession.createClient(sharedSecret = secret, sessionIndex = 1)
 
         for (j in plaintext.indices) {
             buffer.put(64 + j, plaintext[j])

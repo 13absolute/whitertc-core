@@ -152,6 +152,9 @@ actual object CryptoProvider {
     actual fun signSha256Ecdsa(privateKey: ByteArray, data: ByteArray): ByteArray =
         Secp256r1.sign(privateKey, data) { secureRandomBytes(it) }
 
+    actual fun computeEcdhSharedSecret(privateKey: ByteArray, peerPublicPoint65: ByteArray): ByteArray =
+        Secp256r1.computeSharedSecret(privateKey, peerPublicPoint65)
+
     actual fun sha256(data: ByteArray, offset: Int, length: Int): ByteArray =
         pureSha256(data, offset, length)
 

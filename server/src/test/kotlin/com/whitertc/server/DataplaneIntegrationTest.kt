@@ -1,5 +1,6 @@
 package com.whitertc.server
 
+import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.channels.DatagramChannel
@@ -46,9 +47,8 @@ class DataplaneIntegrationTest {
             clientChannel.configureBlocking(false)
             clientChannel.connect(InetSocketAddress("127.0.0.1", testPort))
 
-            val clientNoise = NoiseTunnelSession(
-                sendKeyBytes = secretKey,
-                recvKeyBytes = secretKey,
+            val clientNoise = NoiseTunnelSession.createClient(
+                sharedSecret = secretKey,
                 sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP
             )
             val clientFramer = WebRtcMediaFramer()
@@ -167,9 +167,8 @@ class DataplaneIntegrationTest {
             clientChannel.configureBlocking(false)
             clientChannel.connect(InetSocketAddress("127.0.0.1", testPort))
 
-            val clientNoise = NoiseTunnelSession(
-                sendKeyBytes = secretKey,
-                recvKeyBytes = secretKey,
+            val clientNoise = NoiseTunnelSession.createClient(
+                sharedSecret = secretKey,
                 sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP // Session registered as 10.8.0.2
             )
             val clientFramer = WebRtcMediaFramer()
@@ -220,6 +219,109 @@ class DataplaneIntegrationTest {
     }
 
     @Test
+    fun testStatelessNatAllowsDefaultClientIpForNonDefaultSessionTunnelIp() {
+        val testPort = 57429
+        val serverSecret = "server-secret-key-32-bytes-long!".toByteArray(Charsets.UTF_8).copyOf(32)
+        val clientSecret = "client-user20-secret-32-bytes!!".toByteArray(Charsets.UTF_8).copyOf(32)
+        val config = ServerConfig(listenPort = testPort, sharedSecret = "server-secret-key-32-bytes-long!")
+
+        val virtualTun = VirtualLoopbackTun()
+        val assignedTunnelIp = 0x0A080014 // 10.8.0.20
+        val sessionManager = ClientSessionManager(serverSecret)
+        // Register key for 10.8.0.20
+        sessionManager.upsertKey(assignedTunnelIp, clientSecret)
+
+        val router = TurnDataplaneRouter(config, virtualTun, sessionManager)
+        router.start()
+
+        val server = TurnEpollServer(listenPort = testPort, workerThreads = 1)
+        server.start { ctx, msg ->
+            router.processInboundPacket(ctx, msg)
+        }
+
+        try {
+            val clientChannel = DatagramChannel.open()
+            clientChannel.configureBlocking(false)
+            clientChannel.connect(InetSocketAddress("127.0.0.1", testPort))
+
+            // Step 1: STUN ICE handshake binds client endpoint to session 10.8.0.20 via clientSecret
+            val txId = ByteArray(12) { 0x33.toByte() }
+            val reqBytes = StunCodec.createIceBindingRequest(
+                serverUfrag = "srvUfrag",
+                clientUfrag = "clntUfrag",
+                serverIcePwd = clientSecret,
+                transactionId = txId
+            )
+            clientChannel.write(ByteBuffer.wrap(reqBytes))
+
+            val respBuf = ByteBuffer.allocate(512)
+            val deadline = System.currentTimeMillis() + 3000L
+            var bound = false
+            while (System.currentTimeMillis() < deadline) {
+                respBuf.clear()
+                if (clientChannel.read(respBuf) > 0) {
+                    bound = true
+                    break
+                }
+                Thread.sleep(10)
+            }
+            kotlin.test.assertTrue(bound, "Client must complete STUN handshake to bind endpoint")
+
+            // Step 2: Client creates session using standard DEFAULT_CLIENT_IP (10.8.0.2)
+            val clientNoise = NoiseTunnelSession.createClient(
+                sharedSecret = clientSecret,
+                sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP
+            )
+            val clientFramer = WebRtcMediaFramer()
+
+            // Client sends IP packet with standard srcIp = 10.8.0.2
+            val clientIpPacket = createSyntheticIpv4Icmp(
+                srcIp = TurnDataplaneRouter.DEFAULT_CLIENT_IP, // 10.8.0.2
+                dstIp = 0x08080808
+            )
+
+            val clientBuffer = ByteBuffer.allocateDirect(1500)
+            val clientView = clientBuffer.asBufferView()
+            val headroom = 48
+            TurnMuxFrame.writeHeader(
+                buffer = clientView,
+                offset = headroom,
+                frameType = TurnMuxFrame.TYPE_L3_DATAGRAM,
+                pathId = 0,
+                timestamp100us = TurnMuxFrame.nowTimestamp100us(),
+                pathSeqNum = 1L,
+                streamOrFlowId = 0,
+                flagsOrReserved = 0,
+                seqOrOffset = 0L
+            )
+            clientBuffer.position(headroom + TurnMuxFrame.HEADER_SIZE)
+            clientBuffer.put(clientIpPacket)
+
+            val totalPlainLen = TurnMuxFrame.HEADER_SIZE + clientIpPacket.size
+            val cipherLen = clientNoise.encryptInPlace(clientView, headroom, totalPlainLen)
+            val framed = clientFramer.framePacket(
+                buffer = clientView,
+                payloadOffset = headroom - NoiseTunnelSession.HEADER_SIZE,
+                payloadLen = cipherLen
+            )
+
+            clientChannel.write(framed.nioBuffer)
+
+            // Ensure packet is NOT dropped by anti-spoofing and enters TUN translated to assignedTunnelIp (10.8.0.20)
+            Thread.sleep(200)
+            val received = virtualTun.pollInboundPacket()
+            kotlin.test.assertNotNull(received, "Packet with DEFAULT_CLIENT_IP must NOT be dropped by anti-spoofing")
+            val receivedSrcIp = ByteBuffer.wrap(received).getInt(12)
+            kotlin.test.assertEquals(assignedTunnelIp, receivedSrcIp, "StatelessNat44 must translate 10.8.0.2 to 10.8.0.20")
+
+            clientChannel.close()
+        } finally {
+            server.close()
+            router.close()
+        }
+    }
+
+    @Test
     fun testDataplanePacketLossRecoveryViaTarotFec() {
         val testPort = 57423
         val secretKey = "test-secret-key-32-bytes-long!!".toByteArray(Charsets.UTF_8).copyOf(32)
@@ -240,9 +342,8 @@ class DataplaneIntegrationTest {
             clientChannel.configureBlocking(false)
             clientChannel.connect(InetSocketAddress("127.0.0.1", testPort))
 
-            val clientNoise = NoiseTunnelSession(
-                sendKeyBytes = secretKey,
-                recvKeyBytes = secretKey,
+            val clientNoise = NoiseTunnelSession.createClient(
+                sharedSecret = secretKey,
                 sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP
             )
             val clientFramer = WebRtcMediaFramer()
@@ -542,9 +643,8 @@ class DataplaneIntegrationTest {
             assertTrue(bound, "Client must complete initial STUN handshake")
 
             // Step 2: Client -> Server via WebRtcMimicFramer (VP8 header bound as AAD)
-            val clientNoise = NoiseTunnelSession(
-                sendKeyBytes = secretKey,
-                recvKeyBytes = secretKey,
+            val clientNoise = NoiseTunnelSession.createClient(
+                sharedSecret = secretKey,
                 sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP
             )
             val clientMimic = WebRtcMimicFramer()
@@ -688,7 +788,9 @@ class DataplaneIntegrationTest {
 
     @Test
     fun testMultiPortSimultaneous8Ports() {
-        val testPorts = (58220..58227).toList()
+        val testSockets = (0 until 8).map { DatagramSocket(0) }
+        val testPorts = testSockets.map { it.localPort }
+        testSockets.forEach { it.close() }
         val virtualTun = VirtualLoopbackTun()
         val secretStr = "whitertc-secret-key-32b-long!!"
         val sharedSecret = secretStr.toByteArray(Charsets.UTF_8).copyOf(32)
@@ -772,9 +874,8 @@ class DataplaneIntegrationTest {
             assertEquals(8, session.endpoints.size, "All 8 ports must be registered as active endpoints")
 
             // Step 3: Send WebRTC VP8 packets from each of the 8 channels
-            val clientNoise = NoiseTunnelSession(
-                sendKeyBytes = sharedSecret,
-                recvKeyBytes = sharedSecret,
+            val clientNoise = NoiseTunnelSession.createClient(
+                sharedSecret = sharedSecret,
                 sessionIndex = clientIpInt
             )
             val clientMimic = WebRtcMimicFramer()

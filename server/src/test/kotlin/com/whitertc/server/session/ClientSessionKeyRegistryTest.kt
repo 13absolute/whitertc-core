@@ -6,6 +6,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import com.whitertc.core.reliability.TarotFecMode
+import com.whitertc.core.reliability.TransportTier
 
 class ClientSessionKeyRegistryTest {
 
@@ -74,5 +76,37 @@ class ClientSessionKeyRegistryTest {
         assertEquals(2048L, peerStats.bytesOut)
         assertEquals(1L, peerStats.packetsIn)
         assertEquals(2L, peerStats.packetsOut)
+    }
+
+    @Test
+    fun testClientSessionTransportTierSwitching() {
+        val manager = ClientSessionManager(ByteArray(32) { 1 })
+        val clientIp = ClientSessionManager.ipToInt("10.8.0.7")
+        val session = manager.getOrCreateSession(clientIp)!!
+
+        // Default initial tier is TIER_CONSTRAINED
+        assertEquals(TransportTier.TIER_CONSTRAINED, session.activeTier)
+        assertEquals(247_000.0, session.scheduler.currentProfile.channelRateBps)
+
+        // Client sends packet with TIER_BALANCED (e.g. SaluteJazz relay)
+        session.onClientTierReported(TransportTier.TIER_BALANCED)
+        assertEquals(TransportTier.TIER_BALANCED, session.activeTier)
+        assertEquals(2_500_000.0, session.scheduler.currentProfile.channelRateBps)
+        assertEquals(TarotFecMode.DISABLED, session.fecController.activeMode)
+        assertFalse(session.scheduler.currentProfile.useClusters)
+
+        // Client sends packet with TIER_DIRECT (Direct WebRTC)
+        session.onClientTierReported(TransportTier.TIER_DIRECT)
+        assertEquals(TransportTier.TIER_DIRECT, session.activeTier)
+        assertEquals(31_250_000.0, session.scheduler.currentProfile.channelRateBps)
+        assertTrue(session.isDirectWebRtc)
+
+        // Client switches back to TIER_CONSTRAINED (e.g. VK Calls relay)
+        session.onClientTierReported(TransportTier.TIER_CONSTRAINED)
+        assertEquals(TransportTier.TIER_CONSTRAINED, session.activeTier)
+
+        // checkAndSyncTransportProfile() must NOT override explicit tier
+        session.checkAndSyncTransportProfile()
+        assertEquals(TransportTier.TIER_CONSTRAINED, session.activeTier)
     }
 }

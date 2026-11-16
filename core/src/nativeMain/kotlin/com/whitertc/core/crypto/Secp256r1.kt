@@ -79,6 +79,26 @@ internal object Secp256r1 {
         )
     }
 
+    fun computeSharedSecret(privateKey: ByteArray, peerPublicPoint65: ByteArray): ByteArray {
+        require(peerPublicPoint65.size == 65 && peerPublicPoint65[0] == 0x04.toByte()) {
+            "Invalid peer EC public point: must be 65 bytes uncompressed"
+        }
+        val d = IntArray(8)
+        bytesToWordsLE(privateKey, d)
+
+        val peerX = IntArray(8)
+        val peerY = IntArray(8)
+        val xBytes = peerPublicPoint65.copyOfRange(1, 33)
+        val yBytes = peerPublicPoint65.copyOfRange(33, 65)
+        bytesToWordsBE(xBytes, peerX)
+        bytesToWordsBE(yBytes, peerY)
+
+        val sharedPoint = scalarMultiply(d, peerX, peerY)
+        val outX = ByteArray(32)
+        wordsToBytesBE(sharedPoint.first, outX)
+        return outX
+    }
+
     fun sign(privateKey: ByteArray, data: ByteArray, randomBytes: (ByteArray) -> Unit): ByteArray {
         val d = IntArray(8)
         bytesToWordsLE(privateKey, d)

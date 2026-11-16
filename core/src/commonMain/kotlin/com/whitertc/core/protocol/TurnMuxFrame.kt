@@ -1,6 +1,7 @@
 package com.whitertc.core.protocol
 
 import com.whitertc.core.buffer.BufferView
+import com.whitertc.core.reliability.TransportTier
 import com.whitertc.core.time.monotonicNanos
 
 /**
@@ -13,7 +14,10 @@ import com.whitertc.core.time.monotonicNanos
  * 2..3:   senderTimestamp100us (16-bit wrapping timestamp at 100 µs resolution)
  * 4..7:   pathSeqNum (32-bit monotonic sequence number within this path)
  * 8..9:   streamOrFlowId (16-bit StreamID or 5-tuple flow hash)
- * 10..11: flagsOrReserved (16-bit reserved)
+ * 10..11: flagsOrReserved (16-bit):
+ *         - Byte 10 (bits 8..11): TransportTier (0x00=Direct, 0x01=Constrained, 0x02=Balanced, 0x03=Performance)
+ *         - Byte 10 (bits 12..15): Tier sub-flags
+ *         - Byte 11 (bits 0..7): Control flags
  * 12..15: seqOrOffset (32-bit byte offset or global tunnel sequence TSeq)
  */
 object TurnMuxFrame {
@@ -29,6 +33,20 @@ object TurnMuxFrame {
     /** Chaff / Comfort Noise frame emitted during idle intervals to maintain NAT state and RTP pacing. */
     const val TYPE_CHAFF_HEARTBEAT: Byte = 0x06
 
+    // Wire Flags & Transport Tier In-Band Signaling (bytes 10..11)
+    const val MASK_TIER = 0x0F
+    const val SHIFT_TIER = 8
+
+    fun encodeFlags(tier: TransportTier, flags: Int = 0): Int {
+        val tierBits = (tier.wireId.toInt() and MASK_TIER) shl SHIFT_TIER
+        return (tierBits or (flags and 0x00FF)) and 0xFFFF
+    }
+
+    fun extractTier(flagsOrReserved: Int): TransportTier? {
+        val tierId = ((flagsOrReserved ushr SHIFT_TIER) and MASK_TIER).toByte()
+        return TransportTier.fromWireId(tierId)
+    }
+
     data class Header(
         val frameType: Byte,
         val pathId: Int,
@@ -36,7 +54,8 @@ object TurnMuxFrame {
         val pathSeqNum: Long,
         val streamOrFlowId: Int,
         val flagsOrReserved: Int,
-        val seqOrOffset: Long
+        val seqOrOffset: Long,
+        val transportTier: TransportTier? = extractTier(flagsOrReserved)
     )
 
     /**
@@ -104,7 +123,8 @@ object TurnMuxFrame {
             pathSeqNum = pathSeq,
             streamOrFlowId = streamOrFlowId,
             flagsOrReserved = reserved,
-            seqOrOffset = seqOrOffset
+            seqOrOffset = seqOrOffset,
+            transportTier = extractTier(reserved)
         )
     }
 }

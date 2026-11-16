@@ -118,9 +118,8 @@ class WhiteRtcWebRtcAdapter : WebRtcMimicProtocolAdapter {
             noiseAeadKey = serverSecret
         )
 
-        clientNoise = NoiseTunnelSession(
-            sendKeyBytes = serverSecret,
-            recvKeyBytes = serverSecret,
+        clientNoise = NoiseTunnelSession.createClient(
+            sharedSecret = serverSecret,
             sessionIndex = TurnDataplaneRouter.DEFAULT_CLIENT_IP
         )
 

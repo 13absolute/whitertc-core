@@ -112,10 +112,11 @@ class TarotFecController(
      */
     fun onIncomingDataPacket(seq: Long, packet: BufferView) {
         synchronized(lock) {
-            if (!autoAdapt) return
-            val modeChanged = lossMonitor.onPacketReceived(seq)
-            if (modeChanged) {
-                applyMode(lossMonitor.currentMode)
+            if (autoAdapt) {
+                val modeChanged = lossMonitor.onPacketReceived(seq)
+                if (modeChanged) {
+                    applyMode(lossMonitor.currentMode)
+                }
             }
             val fecData = if (autoLengthPrefix) {
                 val rem = packet.capacity()

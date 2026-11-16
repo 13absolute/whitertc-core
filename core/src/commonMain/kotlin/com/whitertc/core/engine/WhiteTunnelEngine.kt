@@ -1,5 +1,6 @@
 package com.whitertc.core.engine
 
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicLong
@@ -10,6 +11,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -41,9 +43,9 @@ import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.reliability.PerFlowSequencer
 import com.whitertc.core.reliability.TarotFecController
 import com.whitertc.core.reliability.TarotFecMode
-import com.whitertc.core.reliability.TransportMode
 import com.whitertc.core.reliability.TransportProfileConfig
 import com.whitertc.core.reliability.TransportProfileResolver
+import com.whitertc.core.reliability.TransportTier
 import com.whitertc.core.reliability.TurnMuxEatScheduler
 import com.whitertc.core.time.monotonicNanos
 import com.whitertc.core.time.parkNanos
@@ -81,9 +83,10 @@ class WhiteTunnelEngine(
     private val externalScope: CoroutineScope? = null
 ) {
     private val currentSessions = sessions.toMutableList()
-    private val scope = externalScope ?: CoroutineScope(Dispatchers.IO + Job())
+    private val scope = externalScope ?: CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val isRunning = AtomicBoolean(false)
+    private val isStopped = AtomicBoolean(false)
     private val channelMigrationMutex = Mutex()
 
     private val _status = MutableStateFlow<TunnelStatus>(TunnelStatus.Disconnected)
@@ -113,6 +116,7 @@ class WhiteTunnelEngine(
 
     private val lastInboundPacketTimeMs = AtomicLong(Clock.System.now().toEpochMilliseconds())
     private val isReconnecting = AtomicBoolean(false)
+    private val isAutoReconnecting = AtomicBoolean(false)
     private val consecutiveWriteFailures = AtomicInt(0)
 
     var activeChannels: List<UdpSocketChannel> = emptyList()
@@ -145,11 +149,13 @@ class WhiteTunnelEngine(
 
     private val isWebRtcMimic: Boolean = true
     private val isDirectWebRtc: Boolean get() = currentUsedDirect
+    @Volatile
+    var activeTier: TransportTier = TransportTier.TIER_CONSTRAINED
+        private set
 
     private val secretKeyBytes = config.sharedSecret.encodeToByteArray().copyOf(32)
-    private val noiseSession = NoiseTunnelSession(
-        sendKeyBytes = secretKeyBytes,
-        recvKeyBytes = secretKeyBytes,
+    private val noiseSession = NoiseTunnelSession.createClient(
+        sharedSecret = secretKeyBytes,
         sessionIndex = parseTunnelIp(config.tunnelSubnet)
     )
 
@@ -216,6 +222,7 @@ class WhiteTunnelEngine(
 
     suspend fun start() {
         if (!isRunning.compareAndSet(false, true)) return
+        isStopped.store(false)
 
         val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
         val targetChannels = config.targetChannelCount(currentUsedDirect)
@@ -225,13 +232,14 @@ class WhiteTunnelEngine(
 
         _status.value = TunnelStatus.Connecting("Establishing network channels...")
         val provider = RelayProviderRegistry.get(config.providerType) ?: RelayProviderRegistry.findProvider(config.signalingSource)
-        val transportMode = when {
-            isDirectWebRtc -> TransportMode.DIRECT_WEBRTC
-            config.providerType == WhiteRtcConfig.PROVIDER_VK_CALLS -> TransportMode.VK_CALLS_RELAY
-            provider != null && provider.pacingProfile.channelRateBps < RelayPacingProfile.DIRECT_POLICER_RATE_BPS -> TransportMode.VK_CALLS_RELAY
-            else -> TransportMode.STANDARD_TURN
+        val transportTier = when {
+            isDirectWebRtc -> TransportTier.TIER_DIRECT
+            provider != null -> provider.transportTier
+            config.providerType == WhiteRtcConfig.PROVIDER_VK_CALLS -> TransportTier.TIER_CONSTRAINED
+            else -> TransportTier.TIER_BALANCED
         }
-        val profile = TransportProfileResolver.resolve(transportMode)
+        activeTier = transportTier
+        val profile = TransportProfileResolver.resolve(transportTier)
         eatScheduler.applyProfile(profile)
         fecController.setMode(profile.defaultFecMode)
         fecController.autoAdapt = profile.autoAdaptFec
@@ -281,6 +289,7 @@ class WhiteTunnelEngine(
     }
 
     fun stop() {
+        isStopped.store(true)
         if (!isRunning.compareAndSet(true, false)) return
 
         _status.value = TunnelStatus.Disconnected
@@ -292,6 +301,7 @@ class WhiteTunnelEngine(
         subpathTracker.reset()
         noiseSession.resetReplayWindow()
         isReconnecting.store(false)
+        isAutoReconnecting.store(false)
         consecutiveWriteFailures.store(0)
         for (i in 0 until 64) {
             channelBytesIn[i].store(0L)
@@ -350,11 +360,12 @@ class WhiteTunnelEngine(
     }
 
     suspend fun reconnect(): Boolean {
-        if (!isRunning.load()) return false
+        if (isStopped.load()) return false
         if (!isReconnecting.compareAndSet(false, true)) {
             WhiteLogger.w("WhiteTunnelEngine") { "reconnect() skipped: already reconnecting" }
             return false
         }
+        isRunning.store(true)
         try {
             progressiveExpansionJob?.cancel()
             val success = establishChannels()
@@ -416,6 +427,13 @@ class WhiteTunnelEngine(
             }
             false
         }
+    }
+
+    private fun canResolveRelay(): Boolean {
+        if (config.providerType == WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC) return false
+        if (config.signalingSource.isNotBlank()) return true
+        val provider = RelayProviderRegistry.get(config.providerType)
+        return provider != null && provider.canHandle(config.signalingSource)
     }
 
     private fun getTurnEndpointAndCredentials(index: Int): Pair<SocketEndpoint, TurnCredentials>? {
@@ -573,7 +591,7 @@ class WhiteTunnelEngine(
 
         val shouldTryDirect = !config.connectionMode.equals(WhiteRtcConfig.MODE_TURN, ignoreCase = true)
         val hasTurnConfig = !config.connectionMode.equals(WhiteRtcConfig.MODE_DIRECT, ignoreCase = true) &&
-                (currentSessions.isNotEmpty() || !config.turnHost.isNullOrBlank() || config.signalingSource.isNotBlank())
+                (currentSessions.isNotEmpty() || !config.turnHost.isNullOrBlank() || canResolveRelay())
 
         var useDirect = if (shouldTryDirect) {
             if (config.connectionMode.equals(WhiteRtcConfig.MODE_AUTO, ignoreCase = true) && hasTurnConfig) {
@@ -662,7 +680,7 @@ class WhiteTunnelEngine(
         }
 
         // Fast-Start: Resolve 1 initial session if fallback to backup relay is needed
-        if (!useDirect && currentSessions.isEmpty() && config.signalingSource.isNotBlank()) {
+        if (!useDirect && currentSessions.isEmpty() && config.turnHost.isNullOrBlank() && canResolveRelay()) {
             try {
                 _status.value = TunnelStatus.Connecting("Resolving ${config.providerType} relay credentials...")
                 val resolved = signalingResolver.resolve(
@@ -689,7 +707,7 @@ class WhiteTunnelEngine(
                 WhiteLogger.w("WhiteTunnelEngine") { "Direct channel #0 failed to connect. Assessment: $assessment" }
                 if (assessment == ConnectivityAssessment.WHITELIST_MODE_ACTIVE) {
                     useDirect = false
-                    if (currentSessions.isEmpty() && config.signalingSource.isNotBlank()) {
+                    if (currentSessions.isEmpty() && config.turnHost.isNullOrBlank() && canResolveRelay()) {
                         try {
                             _status.value = TunnelStatus.Connecting("Resolving ${config.providerType} relay credentials...")
                             val resolved = signalingResolver.resolve(
@@ -710,6 +728,19 @@ class WhiteTunnelEngine(
             if (res0 == null) return false
 
             currentUsedDirect = useDirect
+
+            val provider = RelayProviderRegistry.get(config.providerType) ?: RelayProviderRegistry.findProvider(config.signalingSource)
+            val transportTier = when {
+                useDirect -> TransportTier.TIER_DIRECT
+                provider != null -> provider.transportTier
+                config.providerType == WhiteRtcConfig.PROVIDER_VK_CALLS -> TransportTier.TIER_CONSTRAINED
+                else -> TransportTier.TIER_BALANCED
+            }
+            activeTier = transportTier
+            val profile = TransportProfileResolver.resolve(transportTier)
+            eatScheduler.applyProfile(profile)
+            fecController.setMode(profile.defaultFecMode)
+            fecController.autoAdapt = profile.autoAdaptFec
 
             val newChannels = listOf(res0.channel)
             val newKeepalives = listOfNotNull(res0.keepalive)
@@ -777,7 +808,11 @@ class WhiteTunnelEngine(
         if (targetCount <= 1) return
 
         progressiveExpansionJob = scope.launch(Dispatchers.IO) {
-            runProgressiveExpansion(currentUsedDirect, ports, targetCount)
+            try {
+                runProgressiveExpansion(currentUsedDirect, ports, targetCount)
+            } catch (t: Throwable) {
+                WhiteLogger.e("WhiteTunnelEngine", "Progressive channel expansion encountered an unexpected error: ${t.message}", t)
+            }
         }
     }
 
@@ -853,8 +888,8 @@ class WhiteTunnelEngine(
                             currentSessions.add(newSession)
                             WhiteLogger.i("WhiteTunnelEngine") { "Progressive expansion: dedicated session acquired for Channel #$i (${newSession.username})" }
                         }
-                    } catch (e: Exception) {
-                        WhiteLogger.w("WhiteTunnelEngine") { "Progressive expansion: session resolution for Channel #$i skipped (${e.message})" }
+                    } catch (t: Throwable) {
+                        WhiteLogger.w("WhiteTunnelEngine") { "Progressive expansion: session resolution for Channel #$i skipped (${t.message})" }
                     }
                 }
 
@@ -1036,7 +1071,7 @@ class WhiteTunnelEngine(
                         timestamp100us = TurnMuxFrame.nowTimestamp100us(),
                         pathSeqNum = 1L,
                         streamOrFlowId = 0,
-                        flagsOrReserved = 0,
+                        flagsOrReserved = TurnMuxFrame.encodeFlags(activeTier),
                         seqOrOffset = 0L
                     )
 
@@ -1308,7 +1343,7 @@ class WhiteTunnelEngine(
     }
 
     private fun triggerAutoReconnect(reason: String, seamless: Boolean = false) {
-        if (!isReconnecting.compareAndSet(false, true)) return
+        if (!isAutoReconnecting.compareAndSet(false, true)) return
         WhiteLogger.i("WhiteTunnelEngine") { "Triggering auto-reconnect: $reason (seamless=$seamless)" }
         scope.launch {
             try {
@@ -1329,7 +1364,7 @@ class WhiteTunnelEngine(
             } catch (e: Throwable) {
                 WhiteLogger.e("WhiteTunnelEngine", "Auto-reconnect failed: ${e.message}", e)
             } finally {
-                isReconnecting.store(false)
+                isAutoReconnecting.store(false)
             }
         }
     }
@@ -1419,7 +1454,7 @@ class WhiteTunnelEngine(
                 timestamp100us = ts,
                 pathSeqNum = decision.pathSeq,
                 streamOrFlowId = decision.flowHash,
-                flagsOrReserved = 0,
+                flagsOrReserved = TurnMuxFrame.encodeFlags(activeTier),
                 seqOrOffset = decision.tseq
             )
 
@@ -1768,7 +1803,7 @@ class WhiteTunnelEngine(
                 timestamp100us = ts,
                 pathSeqNum = 0L,
                 streamOrFlowId = 0,
-                flagsOrReserved = 0,
+                flagsOrReserved = TurnMuxFrame.encodeFlags(activeTier),
                 seqOrOffset = 0L
             )
 
@@ -1832,7 +1867,7 @@ class WhiteTunnelEngine(
                         timestamp100us = ts,
                         pathSeqNum = 0L,
                         streamOrFlowId = 0,
-                        flagsOrReserved = 0,
+                        flagsOrReserved = TurnMuxFrame.encodeFlags(activeTier),
                         seqOrOffset = 0L
                     )
 

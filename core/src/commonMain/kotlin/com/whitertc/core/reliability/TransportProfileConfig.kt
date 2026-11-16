@@ -1,19 +1,34 @@
 package com.whitertc.core.reliability
 
+import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.provider.RelayPacingProfile
 
 /**
- * Underlying transport network mode for WhiteRTC multiplexed tunnels.
+ * Underlying transport network tier for WhiteRTC multiplexed tunnels.
+ * Transmitted in-band via TurnMuxFrame header (byte 10).
  */
-enum class TransportMode {
+enum class TransportTier(val wireId: Byte) {
     /** Pure end-to-end WebRTC mimicry directly between client and VPS ports (SRTP, STUN, Covert DTLS). */
-    DIRECT_WEBRTC,
+    TIER_DIRECT(0x01),
 
-    /** Rate-limited RFC 5766 TURN relay through VKontakte infrastructure (*.turn.vk.me, ChannelData). */
-    VK_CALLS_RELAY,
+    /** Strict hardware-policer limited relay (e.g. VKontakte, 247 KB/s, 2D FEC, optional clusters). */
+    TIER_CONSTRAINED(0x02),
 
-    /** Generic rate-limited RFC 5766 TURN relay (e.g. standard Coturn). */
-    STANDARD_TURN
+    /** High-throughput enterprise relay (e.g. SaluteJazz, modern Coturn, 2.5 MB/s = 20 Mbps, adaptive FEC). */
+    TIER_BALANCED(0x03),
+
+    /** Uncapped high-performance enterprise relay (5.0 MB/s = 40 Mbps, 128 KB burst). */
+    TIER_PERFORMANCE(0x04);
+
+    companion object {
+        fun fromWireId(id: Byte): TransportTier? = when (id.toInt() and 0x0F) {
+            0x01 -> TIER_DIRECT
+            0x02 -> TIER_CONSTRAINED
+            0x03 -> TIER_BALANCED
+            0x04 -> TIER_PERFORMANCE
+            else -> null
+        }
+    }
 }
 
 /**
@@ -21,7 +36,7 @@ enum class TransportMode {
  * Encapsulates pacing, token-bucket limits, multipath striping, wire overhead, FEC, and supervision.
  */
 data class TransportProfileConfig(
-    val mode: TransportMode,
+    val tier: TransportTier,
 
     // --- 1. Pacing & Rate Limiting ---
     val channelRateBps: Double,
@@ -70,7 +85,7 @@ object TransportProfileResolver {
      * FEC disabled on clean wire (0% overhead), consent keepalives, and RTCP feedback loop.
      */
     val DirectWebRtcProfile = TransportProfileConfig(
-        mode = TransportMode.DIRECT_WEBRTC,
+        tier = TransportTier.TIER_DIRECT,
         channelRateBps = 31_250_000.0, // 250 Mbps per channel
         bucketCapacityBytes = 262_144.0, // 256 KB burst
         deficitFloorBytes = -262_144.0, // -256 KB deficit floor
@@ -83,7 +98,7 @@ object TransportProfileResolver {
         useClusters = false, // All ports on single VPS, no artificial cluster split
         recommendedChannels = 8,
         wireOverheadBytes = 48, // Pure SRTP (no TURN ChannelData header)
-        mtu = 1360,
+        mtu = WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
         defaultFecMode = TarotFecMode.DISABLED, // 0% overhead on clean link
         autoAdaptFec = true,
         enableConsentKeepalive = true,
@@ -92,12 +107,12 @@ object TransportProfileResolver {
     )
 
     /**
-     * VK Calls Relay Profile: Strict hardware-policer compliant profile for VKontakte TURN relays.
+     * Constrained Relay Profile: Strict hardware-policer compliant profile for rate-limited TURN relays (e.g. VKontakte).
      * Capped at 247 KB/s per channel with 10.5 KB CBS bucket capacity, 8.96 KB flowlet quantum,
-     * cluster routing for 15ms/60ms latency divergence, 84-byte wire overhead, and 2D Staggered FEC.
+     * optional dynamic cluster routing for latency divergence, 84-byte wire overhead, and 2D Staggered FEC.
      */
-    val VkCallsRelayProfile = TransportProfileConfig(
-        mode = TransportMode.VK_CALLS_RELAY,
+    val ConstrainedRelayProfile = TransportProfileConfig(
+        tier = TransportTier.TIER_CONSTRAINED,
         channelRateBps = 247_000.0, // 247 KB/s (~1.976 Mbps per channel)
         bucketCapacityBytes = 10_500.0, // 10.5 KB hardware policer bucket
         deficitFloorBytes = -4_500.0, // -4.5 KB strict deficit clamp
@@ -107,10 +122,10 @@ object TransportProfileResolver {
         safetyGamma = 0.90,
         flowletQuantumBytes = 8_960, // 8.96 KB (~8 packets of 1120B)
         applyTrackSteering = false,
-        useClusters = true, // Cluster A (15ms) vs Cluster B (60ms) for VK datacenters
+        useClusters = true, // Enables dynamic cluster partition if latency divergence >= 20ms
         recommendedChannels = 24,
         wireOverheadBytes = 84, // 4B ChannelData + 31B VP8 SRTP + margins
-        mtu = 1280,
+        mtu = WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
         defaultFecMode = TarotFecMode.STAGGERED_2D_STANDARD, // 34% overhead to recover policer drops
         autoAdaptFec = false,
         enableConsentKeepalive = false,
@@ -119,33 +134,62 @@ object TransportProfileResolver {
     )
 
     /**
-     * Standard TURN Profile: Generic RFC 5766 TURN relay.
+     * Balanced Relay Profile: High-throughput enterprise relay (e.g. SaluteJazz, standard Coturn).
+     * 2.5 MB/s (20 Mbps) per channel, 64 KB token bucket, 16 KB flowlet quantum,
+     * uniform single-pool scheduling (no cluster split needed), 0% default FEC (adaptive on loss).
      */
-    val StandardTurnProfile = TransportProfileConfig(
-        mode = TransportMode.STANDARD_TURN,
-        channelRateBps = 247_000.0,
-        bucketCapacityBytes = 10_500.0,
-        deficitFloorBytes = -4_500.0,
-        rateFloorBps = 200_000.0,
-        rateCeilingBps = 247_000.0,
-        rateStepBps = 10_000.0,
+    val BalancedRelayProfile = TransportProfileConfig(
+        tier = TransportTier.TIER_BALANCED,
+        channelRateBps = 2_500_000.0, // 2.5 MB/s (20 Mbps per channel)
+        bucketCapacityBytes = 65_536.0, // 64 KB burst capacity
+        deficitFloorBytes = -65_536.0,
+        rateFloorBps = 500_000.0, // 4 Mbps floor
+        rateCeilingBps = 5_000_000.0, // 40 Mbps ceiling
+        rateStepBps = 50_000.0,
         safetyGamma = 0.90,
-        flowletQuantumBytes = 8_960,
+        flowletQuantumBytes = 16_384, // 16 KB flowlet quantum
         applyTrackSteering = false,
-        useClusters = false,
-        recommendedChannels = 9,
+        useClusters = false, // Single unified pool for uniform enterprise relays
+        recommendedChannels = 8,
         wireOverheadBytes = 84,
-        mtu = 1280,
-        defaultFecMode = TarotFecMode.STAGGERED_2D_STANDARD,
-        autoAdaptFec = false,
+        mtu = WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
+        defaultFecMode = TarotFecMode.DISABLED, // 0% overhead on clean link
+        autoAdaptFec = true,
         enableConsentKeepalive = false,
         enableRtcpFeedback = false,
-        staleTimeoutNanos = 5_000_000_000L
+        staleTimeoutNanos = 10_000_000_000L
     )
 
-    fun resolve(mode: TransportMode): TransportProfileConfig = when (mode) {
-        TransportMode.DIRECT_WEBRTC -> DirectWebRtcProfile
-        TransportMode.VK_CALLS_RELAY -> VkCallsRelayProfile
-        TransportMode.STANDARD_TURN -> StandardTurnProfile
+    /**
+     * Performance Relay Profile: Uncapped high-performance enterprise relay.
+     * 5.0 MB/s (40 Mbps) per channel, 128 KB token bucket, 32 KB flowlet quantum.
+     */
+    val PerformanceRelayProfile = TransportProfileConfig(
+        tier = TransportTier.TIER_PERFORMANCE,
+        channelRateBps = 5_000_000.0, // 5.0 MB/s (40 Mbps per channel)
+        bucketCapacityBytes = 131_072.0, // 128 KB burst capacity
+        deficitFloorBytes = -131_072.0,
+        rateFloorBps = 1_000_000.0,
+        rateCeilingBps = 10_000_000.0,
+        rateStepBps = 100_000.0,
+        safetyGamma = 0.90,
+        flowletQuantumBytes = 32_768,
+        applyTrackSteering = false,
+        useClusters = false,
+        recommendedChannels = 8,
+        wireOverheadBytes = 84,
+        mtu = WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
+        defaultFecMode = TarotFecMode.DISABLED,
+        autoAdaptFec = true,
+        enableConsentKeepalive = false,
+        enableRtcpFeedback = false,
+        staleTimeoutNanos = 10_000_000_000L
+    )
+
+    fun resolve(tier: TransportTier): TransportProfileConfig = when (tier) {
+        TransportTier.TIER_DIRECT -> DirectWebRtcProfile
+        TransportTier.TIER_CONSTRAINED -> ConstrainedRelayProfile
+        TransportTier.TIER_BALANCED -> BalancedRelayProfile
+        TransportTier.TIER_PERFORMANCE -> PerformanceRelayProfile
     }
 }
