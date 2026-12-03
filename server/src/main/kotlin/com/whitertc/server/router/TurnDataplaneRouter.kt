@@ -493,11 +493,10 @@ class TurnDataplaneRouter(
             val tunnelIp = resolveTunnelIp(sessionIndex)
 
             val session = sessionManager.getSessionByEndpoint(msg.sender())
-                ?: sessionManager.registerTraffic(tunnelIp, ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
+                ?: sessionManager.getSession(tunnelIp)
+                ?: sessionManager.getOrCreateSession(tunnelIp)
                 ?: return
-            session.registerOrUpdateEndpoint(ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
-            session.totalBytesIn.addAndGet(readable.toLong())
-            session.totalPacketsIn.incrementAndGet()
+
             val seq = cipherSlice.getLong(4)
             session.fecController.onIncomingDataPacket(seq, cipherSlice)
 
@@ -510,6 +509,10 @@ class TurnDataplaneRouter(
             )
 
             if (plainLen > 0) {
+                session.registerOrUpdateEndpoint(ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
+                session.totalBytesIn.addAndGet(readable.toLong())
+                session.totalPacketsIn.incrementAndGet()
+
                 if (session.noiseSession.takeSessionResynced()) {
                     logger.info("Client session 0x${Integer.toHexString(tunnelIp)} resynchronized counter to $seq. Resetting FEC state and purging stale endpoints.")
                     session.fecController.reset()
@@ -597,11 +600,10 @@ class TurnDataplaneRouter(
         val tunnelIp = resolveTunnelIp(sessionIndex)
 
         val session = sessionManager.getSessionByEndpoint(msg.sender())
-            ?: sessionManager.registerTraffic(tunnelIp, ctx, msg.sender(), deframed.hasChannelData, isWebRtcMimic = false)
+            ?: sessionManager.getSession(tunnelIp)
+            ?: sessionManager.getOrCreateSession(tunnelIp)
             ?: return
-        session.registerOrUpdateEndpoint(ctx, msg.sender(), deframed.hasChannelData, isWebRtcMimic = false)
-        session.totalBytesIn.addAndGet(readable.toLong())
-        session.totalPacketsIn.incrementAndGet()
+
         val seq = cipherSlice.getLong(4)
         session.fecController.onIncomingDataPacket(seq, cipherSlice)
 
@@ -612,6 +614,10 @@ class TurnDataplaneRouter(
         )
 
         if (plainLen > 0) {
+            session.registerOrUpdateEndpoint(ctx, msg.sender(), deframed.hasChannelData, isWebRtcMimic = false)
+            session.totalBytesIn.addAndGet(readable.toLong())
+            session.totalPacketsIn.incrementAndGet()
+
             if (session.noiseSession.takeSessionResynced()) {
                 logger.info("Client session 0x${Integer.toHexString(tunnelIp)} resynchronized counter to $seq. Resetting FEC state and purging stale endpoints.")
                 session.fecController.reset()

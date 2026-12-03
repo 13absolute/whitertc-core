@@ -1285,7 +1285,20 @@ class WhiteTunnelEngine(
         scope.launch(Dispatchers.IO) {
             try {
                 WhiteLogger.i("WhiteTunnelEngine") { "Self-healing: attempting reconnect for channel #$channelIndex..." }
-                val res = setupSingleChannel(channelIndex, useDirect, ports)
+                var res: ChannelSetupResult? = null
+                val maxRetries = 4
+                for (attempt in 1..maxRetries) {
+                    if (!isRunning.load() || !scope.isActive) break
+                    res = setupSingleChannel(channelIndex, useDirect, ports)
+                    if (res != null) break
+                    if (attempt < maxRetries) {
+                        val backoffMs = 1500L * attempt
+                        WhiteLogger.w("WhiteTunnelEngine") {
+                            "Self-healing: Channel #$channelIndex attempt $attempt/$maxRetries failed, retrying in ${backoffMs}ms..."
+                        }
+                        delay(backoffMs)
+                    }
+                }
                 if (res != null) {
                     channelMigrationMutex.withLock {
                         if (!isRunning.load() || !scope.isActive) {
