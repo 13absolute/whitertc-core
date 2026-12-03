@@ -8,6 +8,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.flywaydb.core.Flyway
+import org.flywaydb.core.api.Location
+import org.flywaydb.core.api.ResourceProvider
+import org.flywaydb.core.api.resource.LoadableResource
+import org.flywaydb.core.internal.resource.classpath.ClassPathResource
 import org.jetbrains.exposed.v1.core.Transaction
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
@@ -69,6 +73,7 @@ object DatabaseFactory {
         try {
             val flyway = Flyway.configure()
                 .dataSource(flywayDataSource)
+                .resourceProvider(ClasspathMigrationResourceProvider())
                 .baselineOnMigrate(true)
                 .baselineVersion("0")
                 .load()
@@ -121,6 +126,41 @@ object DatabaseFactory {
     fun close() {
         if (::dataSource.isInitialized && !dataSource.isClosed) {
             dataSource.close()
+        }
+    }
+}
+
+private class ClasspathMigrationResourceProvider(
+    private val classLoader: ClassLoader = Thread.currentThread().contextClassLoader
+        ?: DatabaseFactory::class.java.classLoader
+) : ResourceProvider {
+    private val location = Location("classpath:db/migration")
+
+    private val migrationFiles: List<String> by lazy {
+        val stream = classLoader.getResourceAsStream("db/migration/migrations.index")
+            ?: return@lazy emptyList()
+        stream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+            lines.map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        }
+    }
+
+    override fun getResource(name: String): LoadableResource? {
+        val normalized = name.removePrefix("classpath:").removePrefix("/")
+        val path = if (normalized.startsWith("db/migration/")) normalized else "db/migration/$normalized"
+        val resource = ClassPathResource(location, path, classLoader, Charsets.UTF_8)
+        return if (resource.exists()) resource else null
+    }
+
+    override fun getResources(prefix: String, suffixes: Array<out String>): Collection<LoadableResource> {
+        return migrationFiles.mapNotNull { fileName ->
+            val matchesPrefix = fileName.startsWith(prefix)
+            val matchesSuffix = suffixes.isEmpty() || suffixes.any { fileName.endsWith(it) }
+            if (matchesPrefix && matchesSuffix) {
+                ClassPathResource(location, "db/migration/$fileName", classLoader, Charsets.UTF_8)
+                    .takeIf { it.exists() }
+            } else {
+                null
+            }
         }
     }
 }

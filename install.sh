@@ -224,8 +224,16 @@ echo -e "  Скачивание нативного датаплейна ${CLR_CY
 curl -fsSL --retry 3 "$DOWNLOAD_URL_BASE/whitertc-server" -o "$INSTALL_DIR/core/whitertc-server"
 chmod +x "$INSTALL_DIR/core/whitertc-server"
 
-echo -e "  Скачивание контрол-плейна ${CLR_CYAN}backend.jar${CLR_RESET}..."
-curl -fsSL --retry 3 "$DOWNLOAD_URL_BASE/backend.jar" -o "$INSTALL_DIR/backend/backend.jar"
+echo -e "  Скачивание нативного контрол-плейна ${CLR_CYAN}whitertc-backend${CLR_RESET}..."
+if curl -fsSL --retry 3 "$DOWNLOAD_URL_BASE/whitertc-backend" -o "$INSTALL_DIR/backend/whitertc-backend"; then
+    chmod +x "$INSTALL_DIR/backend/whitertc-backend"
+    rm -f "$INSTALL_DIR/backend/backend.jar"
+    BACKEND_EXEC="/opt/whitertc/backend/whitertc-backend -Xmx64m"
+else
+    echo -e "  Нативный бинарник не найден, скачивание ${CLR_CYAN}backend.jar${CLR_RESET}..."
+    curl -fsSL --retry 3 "$DOWNLOAD_URL_BASE/backend.jar" -o "$INSTALL_DIR/backend/backend.jar"
+    BACKEND_EXEC="/usr/bin/java -Xmx512m -jar /opt/whitertc/backend/backend.jar"
+fi
 
 echo -e "  Скачивание утилиты управления ${CLR_CYAN}whitertc-admin${CLR_RESET}..."
 curl -fsSL --retry 3 "$DOWNLOAD_URL_BASE/whitertc-admin" -o "/usr/local/bin/whitertc-admin"
@@ -301,7 +309,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 WantedBy=multi-user.target
 CORE_SVC_EOF
 
-cat << 'BACKEND_SVC_EOF' > /etc/systemd/system/whitertc-backend.service
+cat << BACKEND_SVC_EOF > /etc/systemd/system/whitertc-backend.service
 [Unit]
 Description=WhiteRTC Control Plane Backend
 After=network.target whitertc-core.service
@@ -312,7 +320,7 @@ Type=simple
 User=root
 WorkingDirectory=/opt/whitertc
 EnvironmentFile=/opt/whitertc/config.env
-ExecStart=/usr/bin/java -Xmx512m -jar /opt/whitertc/backend/backend.jar
+ExecStart=${BACKEND_EXEC}
 Restart=always
 RestartSec=3
 LimitNOFILE=65535

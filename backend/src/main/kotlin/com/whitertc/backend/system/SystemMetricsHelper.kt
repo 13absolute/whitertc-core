@@ -1,5 +1,6 @@
 package com.whitertc.backend.system
 
+import com.sun.management.OperatingSystemMXBean as SunOperatingSystemMXBean
 import java.io.File
 import java.lang.management.ManagementFactory
 
@@ -16,21 +17,12 @@ object SystemMetricsHelper {
 
     fun getMetrics(): SystemMetrics {
         val osBean = ManagementFactory.getOperatingSystemMXBean()
+        val sunOsBean = osBean as? SunOperatingSystemMXBean
 
-        val cpuPercent = try {
-            val method = osBean.javaClass.getMethod("getCpuLoad")
-            val v = (method.invoke(osBean) as? Number)?.toDouble() ?: -1.0
-            if (v >= 0.0) {
-                v * 100.0
-            } else {
-                val sysLoad = osBean.systemLoadAverage
-                if (sysLoad >= 0.0) {
-                    (sysLoad / osBean.availableProcessors.coerceAtLeast(1)) * 100.0
-                } else {
-                    0.0
-                }
-            }
-        } catch (_: Exception) {
+        val rawCpu = sunOsBean?.cpuLoad ?: -1.0
+        val cpuPercent = if (rawCpu >= 0.0) {
+            rawCpu * 100.0
+        } else {
             val sysLoad = osBean.systemLoadAverage
             if (sysLoad >= 0.0) {
                 (sysLoad / osBean.availableProcessors.coerceAtLeast(1)) * 100.0
@@ -39,16 +31,17 @@ object SystemMetricsHelper {
             }
         }
 
-        var totalRam = 0L
-        var freeRam = 0L
-        try {
-            val totalMethod = osBean.javaClass.getMethod("getTotalMemorySize")
-            val freeMethod = osBean.javaClass.getMethod("getFreeMemorySize")
-            totalRam = (totalMethod.invoke(osBean) as? Number)?.toLong() ?: 0L
-            freeRam = (freeMethod.invoke(osBean) as? Number)?.toLong() ?: 0L
-        } catch (_: Exception) {
-            totalRam = Runtime.getRuntime().totalMemory()
-            freeRam = Runtime.getRuntime().freeMemory()
+        var totalRam = sunOsBean?.totalMemorySize ?: 0L
+        var freeRam = sunOsBean?.freeMemorySize ?: 0L
+        if (totalRam <= 0L) {
+            val procMem = readLinuxProcMeminfo()
+            if (procMem != null) {
+                totalRam = procMem.first
+                freeRam = procMem.second
+            } else {
+                totalRam = Runtime.getRuntime().totalMemory()
+                freeRam = Runtime.getRuntime().freeMemory()
+            }
         }
         val usedRam = (totalRam - freeRam).coerceAtLeast(0L)
 
@@ -67,6 +60,34 @@ object SystemMetricsHelper {
             diskTotalBytes = totalDisk,
             uptimeSeconds = uptimeSeconds
         )
+    }
+
+    private fun readLinuxProcMeminfo(): Pair<Long, Long>? {
+        val meminfo = File("/proc/meminfo")
+        if (!meminfo.isFile) return null
+        return runCatching {
+            var totalKb = -1L
+            var availableKb = -1L
+            var freeKb = -1L
+            meminfo.forEachLine { line ->
+                when {
+                    line.startsWith("MemTotal:") -> totalKb = parseMeminfoKb(line)
+                    line.startsWith("MemAvailable:") -> availableKb = parseMeminfoKb(line)
+                    line.startsWith("MemFree:") -> freeKb = parseMeminfoKb(line)
+                }
+            }
+            if (totalKb > 0L) {
+                val effectiveFreeKb = if (availableKb >= 0L) availableKb else freeKb.coerceAtLeast(0L)
+                (totalKb * 1024L) to (effectiveFreeKb * 1024L)
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    private fun parseMeminfoKb(line: String): Long {
+        val parts = line.trim().split(Regex("\\s+"))
+        return parts.getOrNull(1)?.toLongOrNull() ?: -1L
     }
 
     fun formatUptime(seconds: Long): String {

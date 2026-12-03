@@ -33,7 +33,7 @@ jobs:
 
       - name: Make scripts executable
         run: |
-          chmod +x gradlew build_server_native.sh whitertc-admin
+          chmod +x gradlew build_server_native.sh build_backend_native.sh whitertc-admin
 
       - name: Build Backend Fat JAR
         run: |
@@ -43,14 +43,19 @@ jobs:
         run: |
           ./build_server_native.sh
 
+      - name: Build Native Backend (GraalVM in Oracle Linux 8 container)
+        run: |
+          ./build_backend_native.sh
+
       - name: Prepare Release Assets
         run: |
           mkdir -p release-assets
           cp server/build/native/nativeCompile/whitertc-server release-assets/whitertc-server
+          cp backend/build/native/nativeCompile/whitertc-backend release-assets/whitertc-backend
           cp backend/build/libs/backend-all.jar release-assets/backend.jar
           cp whitertc-admin release-assets/whitertc-admin
           cd release-assets
-          sha256sum whitertc-server backend.jar whitertc-admin > sha256sums.txt
+          sha256sum whitertc-server whitertc-backend backend.jar whitertc-admin > sha256sums.txt
           ls -la
 
       - name: Create GitHub Release
@@ -63,6 +68,7 @@ jobs:
           generate_release_notes: true
           files: |
             release-assets/whitertc-server
+            release-assets/whitertc-backend
             release-assets/backend.jar
             release-assets/whitertc-admin
             release-assets/sha256sums.txt

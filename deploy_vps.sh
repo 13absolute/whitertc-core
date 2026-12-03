@@ -18,13 +18,17 @@ echo "=================================================================="
 
 # 1. Build artifacts
 if [ "$SKIP_BUILD" != "1" ]; then
-    echo "==> [1/6] Building GraalVM native core (:server) and Fat JAR backend (:backend)..."
+    echo "==> [1/6] Building GraalVM native core (:server) and native control plane (:backend)..."
     cd "$PROJECT_ROOT"
-    ./gradlew :backend:buildFatJar --no-daemon
-    
+
     if [ "$BUILD_NATIVE" = "1" ] || [ ! -f "$PROJECT_ROOT/server/build/native/nativeCompile/whitertc-server" ]; then
         echo "==> Building GraalVM native AOT core binary..."
         "$PROJECT_ROOT/build_server_native.sh"
+    fi
+
+    if [ "$BUILD_NATIVE" = "1" ] || [ ! -f "$PROJECT_ROOT/backend/build/native/nativeCompile/whitertc-backend" ]; then
+        echo "==> Building GraalVM native AOT backend binary..."
+        "$PROJECT_ROOT/build_backend_native.sh"
     fi
 else
     echo "==> [1/6] Skipping build step (SKIP_BUILD=1)..."
@@ -46,10 +50,19 @@ sudo systemctl disable whitertc.service 2>/dev/null || true
 
 # 4. Upload distributions and CLI utility
 echo "==> [4/6] Synchronizing files to VPS..."
+BACKEND_NATIVE_SRC="$PROJECT_ROOT/backend/build/native/nativeCompile/whitertc-backend"
 BACKEND_JAR="$PROJECT_ROOT/backend/build/libs/backend-all.jar"
-if [ -f "$BACKEND_JAR" ]; then
+if [ -f "$BACKEND_NATIVE_SRC" ]; then
+    echo "==> Copying native backend binary ($BACKEND_NATIVE_SRC)..."
+    rsync -avzP "$BACKEND_NATIVE_SRC" "$VPS_HOST:/opt/whitertc/backend/whitertc-backend" 2>/dev/null || scp "$BACKEND_NATIVE_SRC" "$VPS_HOST:/opt/whitertc/backend/whitertc-backend"
+    if [ -f "$(dirname "$BACKEND_NATIVE_SRC")/libmanagement_ext.so" ]; then
+        scp "$(dirname "$BACKEND_NATIVE_SRC")/libmanagement_ext.so" "$VPS_HOST:/opt/whitertc/backend/libmanagement_ext.so" 2>/dev/null || true
+    fi
+    ssh "$VPS_HOST" "chmod +x /opt/whitertc/backend/whitertc-backend && rm -f /opt/whitertc/backend/backend.jar"
+elif [ -f "$BACKEND_JAR" ]; then
     echo "==> Copying backend Fat JAR ($BACKEND_JAR)..."
     rsync -avzP "$BACKEND_JAR" "$VPS_HOST:/opt/whitertc/backend/backend.jar" 2>/dev/null || scp "$BACKEND_JAR" "$VPS_HOST:/opt/whitertc/backend/backend.jar"
+    ssh "$VPS_HOST" "rm -f /opt/whitertc/backend/whitertc-backend"
 elif [ -d "$PROJECT_ROOT/backend/build/install/backend" ]; then
     scp -r "$PROJECT_ROOT/backend/build/install/backend/"* "$VPS_HOST:/opt/whitertc/backend/"
 fi
@@ -313,7 +326,9 @@ CORE_SVC_EOF
 
 # Service 2: whitertc-backend.service (Control Plane)
 BACKEND_EXEC="/opt/whitertc/backend/bin/backend"
-if [ -f "/opt/whitertc/backend/backend.jar" ]; then
+if [ -x "/opt/whitertc/backend/whitertc-backend" ]; then
+    BACKEND_EXEC="/opt/whitertc/backend/whitertc-backend -Xmx64m"
+elif [ -f "/opt/whitertc/backend/backend.jar" ]; then
     JAVA_BIN="/usr/bin/java"
     if [ -x "/opt/jre21/bin/java" ]; then
         JAVA_BIN="/opt/jre21/bin/java"

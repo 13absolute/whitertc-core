@@ -5,6 +5,7 @@ plugins {
     alias(libs.plugins.ktor)
     alias(libs.plugins.koin.compiler)
     alias(libs.plugins.kotlin.serialization)
+    id("org.graalvm.buildtools.native")
 }
 
 group = "com.whitertc"
@@ -20,6 +21,20 @@ ktor {
     }
 }
 
+tasks.named<Copy>("processResources") {
+    val migrationDir = file("src/main/resources/db/migration")
+    inputs.dir(migrationDir)
+    doLast {
+        val outDir = destinationDir.resolve("db/migration")
+        outDir.mkdirs()
+        val sqlFiles = migrationDir.listFiles { f -> f.isFile && f.name.endsWith(".sql") }
+            ?.map { it.name }
+            ?.sorted()
+            ?: emptyList()
+        outDir.resolve("migrations.index").writeText(sqlFiles.joinToString("\n") + "\n")
+    }
+}
+
 tasks.named<ShadowJar>("shadowJar") {
     archiveFileName.set("backend-all.jar")
     mergeServiceFiles()
@@ -30,6 +45,25 @@ tasks.named<ShadowJar>("shadowJar") {
 
 kotlin {
     jvmToolchain(21)
+}
+
+graalvmNative {
+    binaries {
+        named("main") {
+            imageName.set("whitertc-backend")
+            mainClass.set("com.whitertc.backend.BackendApplicationKt")
+            buildArgs.addAll(
+                "--no-fallback",
+                "-O3",
+                "-march=compatibility",
+                "-H:+ReportExceptionStackTraces",
+                "--enable-native-access=ALL-UNNAMED",
+                "--enable-url-protocols=http,https",
+                "-H:+UnlockExperimentalVMOptions"
+            )
+        }
+    }
+    toolchainDetection.set(false)
 }
 
 koinCompiler {
@@ -68,7 +102,6 @@ dependencies {
     implementation(libs.kotlin.telegram.bot)
     implementation(libs.retrofit.core)
     implementation(libs.zxing.core)
-    implementation(libs.zxing.javase)
 
     testImplementation(libs.ktor.serverTestHost)
     testImplementation(libs.kotlin.testJunit)
