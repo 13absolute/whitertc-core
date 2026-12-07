@@ -69,20 +69,30 @@ class DnsSlotRateControllerTest {
     @Test
     fun silentBlackholeTriggersQuarantineWithoutFalselyQuarantiningActiveSlot() {
         val cc = DnsSlotRateController(slotId = 4, initialRttMs = 150L, startedAtSec = 0.0)
-        cc.onResponse(1.0, 0.15, DnsResponseCode.NOERROR.wireCode, tcEmpty = false, edeCode = DnsResponseParseResult.NO_EDE, sentTag = SlotCcState.STARTUP)
-
-        // 8 consecutive timeouts within <2s of last ACK must only enter DRAIN, not QUARANTINE
-        repeat(8) { idx ->
-            assertNull(cc.onLoss(1.5 + idx * 0.02, cc.state))
+        var t = 0.1
+        repeat(20) {
+            cc.onResponse(t, 0.15, DnsResponseCode.NOERROR.wireCode, tcEmpty = false, edeCode = DnsResponseParseResult.NO_EDE, sentTag = cc.state)
+            t += 0.02
         }
-        assertTrue(cc.state != SlotCcState.QUARANTINE)
 
-        // After >=2s of silence with >=8 consecutive losses, slot enters QUARANTINE cleanly
-        cc.onResponse(2.0, 0.15, DnsResponseCode.NOERROR.wireCode, tcEmpty = false, edeCode = DnsResponseParseResult.NO_EDE, sentTag = cc.state)
-        repeat(7) { idx ->
-            assertNull(cc.onLoss(4.1 + idx * 0.05, cc.state))
+        // Simultaneous burst of timeouts at +2.2s silence (single tick / zero spread) must drain & cut rate, NOT quarantine
+        val ackAt = t - 0.02
+        repeat(12) {
+            assertNull(cc.onLoss(ackAt + 2.2, cc.state))
         }
-        assertNull(cc.onLoss(4.5, cc.state))
+        assertEquals(SlotCcState.DRAIN, cc.state)
+        assertTrue(cc.rateHi.isFinite())
+        val learnedCeiling = cc.rateHi
+
+        // Sustained silence past >=4.6s with losses spread >=2.2s enters QUARANTINE
+        cc.onLoss(ackAt + 3.5, cc.state)
+        val outcome = cc.onLoss(ackAt + 4.7, cc.state)
+        assertNotNull(outcome)
         assertEquals(SlotCcState.QUARANTINE, cc.state)
+
+        // Exiting quarantine must preserve learned rateHi instead of resetting to infinity
+        assertTrue(cc.maybeExitQuarantine(ackAt + 20.0))
+        assertEquals(learnedCeiling, cc.rateHi)
+        assertTrue(cc.targetRate < learnedCeiling)
     }
 }

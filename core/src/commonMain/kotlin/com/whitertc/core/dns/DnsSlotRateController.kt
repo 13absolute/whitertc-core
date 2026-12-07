@@ -40,7 +40,9 @@ class DnsSlotRateController(
         const val HEADROOM_ETA = 0.90
         const val PROBE_GAIN = 1.25
         const val PROBE_FAST_GAIN = 1.45
+        const val CEILING_PROBE_GAIN = 1.10
         const val BETA_CUT = 0.80
+        const val RECOVERY_CUT_SILENT_BURST = 0.70
         const val DRAIN_MULT = 0.75
         const val PROBE_DUR_RTTS = 3.5
         const val DRAIN_DUR_RTTS = 2.0
@@ -49,9 +51,13 @@ class DnsSlotRateController(
         private const val OUTCOME_WINDOW = 40
         private const val RTT_TREND_WINDOW = 20
         private const val MIN_RTT_WINDOW_SEC = 10.0
+        private const val INITIAL_PROBE_INTERVAL_SEC = 1.5
+        private const val MAX_CEILING_PROBE_INTERVAL_SEC = 10.0
         private const val CONSEC_LOSS_QUARANTINE_THRESHOLD = 8
         private const val CONSEC_LOSS_REPLACE_THRESHOLD = 14
-        private const val BLACKHOLE_SILENCE_SEC = 2.0
+        private const val BLACKHOLE_SILENCE_SEC = 4.6
+        private const val BLACKHOLE_SPREAD_SEC = 2.2
+        private const val CLIFF_COOLDOWN_SEC = 2.4
 
         private const val EDE_BLOCKED = 15
         private const val EDE_CENSORED = 16
@@ -82,10 +88,12 @@ class DnsSlotRateController(
 
     private var minRttSetAtSec: Double = startedAtSec
     private var lastAckSec: Double = startedAtSec
+    private var firstSilentLossSec: Double = 0.0
+    private var cliffCooldownUntilSec: Double = 0.0
     private var stateEnterSec: Double = startedAtSec
     private var nextRoundSec: Double = startedAtSec + srttSec
     private var lastProbeSec: Double = startedAtSec
-    private var probeIntervalSec: Double = 1.0
+    private var probeIntervalSec: Double = INITIAL_PROBE_INTERVAL_SEC
     private var fullBw: Double = 0.0
     private var roundsNoGrowth: Int = 0
     private var consecLosses: Int = 0
@@ -145,13 +153,14 @@ class DnsSlotRateController(
     fun maybeExitQuarantine(nowSec: Double): Boolean {
         if (state != SlotCcState.QUARANTINE) return true
         if (nowSec < quarantineUntilSec) return false
-        targetRate = 16.0
+        val learnedCap = if (rateHi.isFinite()) rateHi * HEADROOM_ETA else 16.0
+        targetRate = maxOf(R_MIN, minOf(16.0, learnedCap))
         rateQps = targetRate
-        rateHi = Double.POSITIVE_INFINITY
         fullBw = 0.0
         roundsNoGrowth = 0
         consecLosses = 0
         lossesSinceLastAck = 0
+        firstSilentLossSec = 0.0
         consecServFail = 0
         lastAckSec = nowSec
         outcomeRing.clear()
@@ -212,6 +221,7 @@ class DnsSlotRateController(
         // 2. Valid tunnel response: update RTT & 1.0s steady delivery window
         consecLosses = 0
         lossesSinceLastAck = 0
+        firstSilentLossSec = 0.0
         consecServFail = 0
         lastAckSec = nowSec
         val clampedRtt = rttSec.coerceIn(0.005, 3.0)
@@ -244,7 +254,8 @@ class DnsSlotRateController(
         // 4. PA-BBR state transitions
         when (state) {
             SlotCcState.STARTUP -> {
-                val startupCap = minOf(effectiveRateMax(), STARTUP_SOFT_CAP)
+                val learnedCap = if (rateHi.isFinite()) maxOf(R_MIN, rateHi * HEADROOM_ETA) else Double.POSITIVE_INFINITY
+                val startupCap = minOf(effectiveRateMax(), STARTUP_SOFT_CAP, learnedCap)
                 if (nowSec >= nextRoundSec) {
                     val roundDuration = maxOf(srttSec, 0.05)
                     nextRoundSec = nowSec + roundDuration
@@ -253,7 +264,9 @@ class DnsSlotRateController(
                     sentInRound = 0
                     if (targetRate >= startupCap) {
                         targetRate = startupCap
-                        rateHi = maxOf(R_MIN, targetRate / HEADROOM_ETA)
+                        if (!rateHi.isFinite()) {
+                            rateHi = maxOf(R_MIN, targetRate / HEADROOM_ETA)
+                        }
                         lastProbeSec = nowSec
                         enterState(SlotCcState.CRUISE, nowSec)
                     } else if (appLimited) {
@@ -264,7 +277,8 @@ class DnsSlotRateController(
                         targetRate = minOf(startupCap, targetRate * STARTUP_GAIN)
                         roundsNoGrowth = 0
                     } else if (++roundsNoGrowth >= 3) {
-                        rateHi = maxOf(R_MIN, steadyDeliv)
+                        val estHi = maxOf(R_MIN, steadyDeliv)
+                        rateHi = if (rateHi.isFinite()) minOf(rateHi, estHi) else estHi
                         targetRate = maxOf(R_MIN, HEADROOM_ETA * rateHi)
                         enterState(SlotCcState.DRAIN, nowSec)
                     }
@@ -287,8 +301,12 @@ class DnsSlotRateController(
                     probeAcked = 0
                     probeLost = 0
                     lastProbeSec = nowSec
-                    val gain = if (targetRate < 90.0) PROBE_FAST_GAIN else PROBE_GAIN
-                    rateQps = minOf(effectiveRateMax(), targetRate * gain)
+                    rateQps = if (rateHi.isFinite()) {
+                        minOf(effectiveRateMax(), maxOf(targetRate * CEILING_PROBE_GAIN, rateHi * 1.02))
+                    } else {
+                        val gain = if (targetRate < 90.0) PROBE_FAST_GAIN else PROBE_GAIN
+                        minOf(effectiveRateMax(), targetRate * gain)
+                    }
                     enterState(SlotCcState.PROBE_UP, nowSec)
                 }
             }
@@ -302,23 +320,27 @@ class DnsSlotRateController(
                     val probedFaster = probeSent >= 12 && sendRate > targetRate * 1.05
                     val saturatedPlateau = probedFaster && steadyDeliv < 0.88 * sendRate
                     if (probeLost >= 3 && pLoss > 0.05) {
-                        rateHi = if (steadyDeliv >= 0.65 * targetRate) {
+                        val observedHi = if (steadyDeliv >= 0.65 * targetRate) {
                             maxOf(R_MIN, minOf(steadyDeliv, targetRate))
                         } else {
                             maxOf(R_MIN, targetRate * 0.90)
                         }
+                        rateHi = if (rateHi.isFinite()) minOf(rateHi, observedHi) else observedHi
                         targetRate = maxOf(R_MIN, HEADROOM_ETA * rateHi)
-                        probeIntervalSec = minOf(3.5, probeIntervalSec * 1.40)
+                        probeIntervalSec = minOf(MAX_CEILING_PROBE_INTERVAL_SEC, probeIntervalSec * 1.60)
                     } else if (saturatedPlateau) {
-                        rateHi = maxOf(R_MIN, steadyDeliv)
+                        val plateauHi = maxOf(R_MIN, steadyDeliv)
+                        rateHi = if (rateHi.isFinite()) minOf(rateHi, plateauHi) else plateauHi
                         targetRate = minOf(targetRate, maxOf(R_MIN, HEADROOM_ETA * rateHi))
-                        probeIntervalSec = minOf(3.5, probeIntervalSec * 1.40)
+                        probeIntervalSec = minOf(MAX_CEILING_PROBE_INTERVAL_SEC, probeIntervalSec * 1.60)
                     } else if (probedFaster && probeAcked >= 3) {
                         targetRate = minOf(effectiveRateMax(), minOf(rateQps, maxOf(targetRate, steadyDeliv * 1.05)))
-                        if (rateHi.isFinite() && targetRate > HEADROOM_ETA * rateHi) {
+                        if (rateHi.isFinite() && probeLost == 0 && targetRate > HEADROOM_ETA * rateHi) {
                             rateHi = targetRate / HEADROOM_ETA
+                        } else if (rateHi.isFinite()) {
+                            targetRate = minOf(targetRate, maxOf(R_MIN, HEADROOM_ETA * rateHi))
                         }
-                        probeIntervalSec = maxOf(1.5, probeIntervalSec * 0.80)
+                        probeIntervalSec = maxOf(2.0, probeIntervalSec * 0.85)
                     }
                     // If probeLost == 0 && probeAcked < 3 (app-limited), keep targetRate unchanged
                     rateQps = maxOf(R_MIN, targetRate)
@@ -335,6 +357,9 @@ class DnsSlotRateController(
     fun onLoss(nowSec: Double, sentTag: SlotCcState): SlotResponseOutcome? {
         consecLosses++
         lossesSinceLastAck++
+        if (lossesSinceLastAck == 1 || firstSilentLossSec <= 0.0) {
+            firstSilentLossSec = nowSec
+        }
         pushOutcome(1)
         if (sentTag == SlotCcState.PROBE_UP && state == SlotCcState.PROBE_UP) {
             probeLost++
@@ -342,7 +367,10 @@ class DnsSlotRateController(
         if (state == SlotCcState.QUARANTINE) {
             return null
         }
-        if (lossesSinceLastAck >= CONSEC_LOSS_QUARANTINE_THRESHOLD && nowSec - lastAckSec >= BLACKHOLE_SILENCE_SEC) {
+        if (lossesSinceLastAck >= CONSEC_LOSS_QUARANTINE_THRESHOLD &&
+            nowSec - lastAckSec >= BLACKHOLE_SILENCE_SEC &&
+            nowSec - firstSilentLossSec >= BLACKHOLE_SPREAD_SEC
+        ) {
             val totalSilentLosses = lossesSinceLastAck
             enterQuarantine(nowSec)
             val replace = quarantineStrikes >= 2 || totalSilentLosses >= CONSEC_LOSS_REPLACE_THRESHOLD
@@ -352,7 +380,7 @@ class DnsSlotRateController(
                 null
             }
         }
-        if (state == SlotCcState.DRAIN) {
+        if (state == SlotCcState.DRAIN || nowSec < cliffCooldownUntilSec) {
             return null
         }
 
@@ -362,7 +390,8 @@ class DnsSlotRateController(
 
         val isCliff = (consecLosses >= 3) || (n >= 15 && losses >= 5 && losses.toDouble() / n >= 0.10)
         if (isCliff) {
-            onPolicerCliff(nowSec, explicit = false)
+            val silentBurst = lossesSinceLastAck >= CONSEC_LOSS_QUARANTINE_THRESHOLD
+            onPolicerCliff(nowSec, explicit = false, silentBurst = silentBurst)
             if (targetRate <= R_MIN + 0.5 && losses >= 12) {
                 return SlotResponseOutcome(replaceSlot = true, reason = "collapsed rateQps=$rateQps losses=$losses/$n")
             }
@@ -370,27 +399,43 @@ class DnsSlotRateController(
         return null
     }
 
-    private fun onPolicerCliff(nowSec: Double, explicit: Boolean) {
+    private fun onPolicerCliff(nowSec: Double, explicit: Boolean, silentBurst: Boolean = false) {
         val windowSpan = minOf(1.0, maxOf(nowSec - startedAtSec, 0.2))
         val steadyDeliv = ackTs1s.size / windowSpan
-        val cut = if (explicit) 0.70 else BETA_CUT
-        rateHi = when (state) {
-            SlotCcState.PROBE_UP -> maxOf(R_MIN, minOf(if (steadyDeliv >= 0.65 * rateQps) steadyDeliv * 1.02 else rateQps, rateQps / PROBE_GAIN / HEADROOM_ETA))
+        val cut = when {
+            explicit || silentBurst -> RECOVERY_CUT_SILENT_BURST
+            else -> BETA_CUT
+        }
+        val candidateHi = when (state) {
+            SlotCcState.PROBE_UP -> maxOf(
+                R_MIN,
+                minOf(
+                    if (steadyDeliv >= 0.65 * rateQps) steadyDeliv * 1.02 else rateQps * cut,
+                    rateQps / PROBE_GAIN / HEADROOM_ETA
+                )
+            )
             else -> {
                 val anchored = if (steadyDeliv >= 0.65 * rateQps) minOf(steadyDeliv, rateQps * cut) else rateQps * cut
                 maxOf(R_MIN, anchored)
             }
         }
+        rateHi = if (rateHi.isFinite()) minOf(rateHi, candidateHi) else candidateHi
         targetRate = maxOf(R_MIN, HEADROOM_ETA * rateHi)
-        probeIntervalSec = minOf(1.8, maxOf(1.0, probeIntervalSec * 1.25))
+        probeIntervalSec = if (silentBurst) {
+            minOf(MAX_CEILING_PROBE_INTERVAL_SEC, maxOf(probeIntervalSec * 1.60, 4.5))
+        } else {
+            minOf(MAX_CEILING_PROBE_INTERVAL_SEC, maxOf(2.0, probeIntervalSec * 1.40))
+        }
         consecLosses = 0
         outcomeRing.clear()
+        cliffCooldownUntilSec = nowSec + CLIFF_COOLDOWN_SEC
         enterState(SlotCcState.DRAIN, nowSec)
     }
 
     private fun enterQuarantine(nowSec: Double) {
         quarantineStrikes++
         lossesSinceLastAck = 0
+        firstSilentLossSec = 0.0
         val shift = (quarantineStrikes - 1).coerceIn(0, 3)
         val duration = (QUARANTINE_INITIAL_SEC * (1 shl shift)).coerceAtMost(QUARANTINE_MAX_SEC)
         quarantineUntilSec = nowSec + duration

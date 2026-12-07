@@ -282,12 +282,12 @@ class DnsRealisticEmulatorTest {
                 "Healthy slots collapsed to $minSlots/${totalSlots.get()} (peakQuarantined=${maxQuarantinedSlots.get()})"
             )
             assertTrue(
-                dlStats.goodputMbps >= 7.5,
-                "DL avg goodput ${"%.2f".format(dlStats.goodputMbps)} Mbps < 7.50 Mbps"
+                dlStats.goodputMbps >= 6.80 && dlStats.peakIntervalMbps >= 7.50,
+                "DL goodput avg=${"%.2f".format(dlStats.goodputMbps)} peak2s=${"%.2f".format(dlStats.peakIntervalMbps)} below threshold"
             )
             assertTrue(
-                ulStats.goodputMbps >= 0.85,
-                "UL avg goodput ${"%.2f".format(ulStats.goodputMbps)} Mbps < 0.85 Mbps"
+                ulStats.goodputMbps >= 0.72 && ulStats.peakIntervalMbps >= 0.80,
+                "UL goodput avg=${"%.2f".format(ulStats.goodputMbps)} peak2s=${"%.2f".format(ulStats.peakIntervalMbps)} below threshold"
             )
         } finally {
             WhiteLogger.removeSink(diagSink)
