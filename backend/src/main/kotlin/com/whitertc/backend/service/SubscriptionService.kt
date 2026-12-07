@@ -660,10 +660,11 @@ class SubscriptionService(
         error("Exhausted tunnel IP address pool (10.8.0.0/16)")
     }
 
-    fun buildWhiteLink(name: String, secretHex: String): String {
+    fun buildWhiteLink(name: String, secretHex: String, mode: String = "auto"): String {
         val encodedName = URLEncoder.encode(name, "UTF-8")
         val portsParam = serverPorts.joinToString(",")
         val base = "white://$serverPublicHost:$serverPrimaryPort?ports=$portsParam&secret=$secretHex"
+        val modePart = if (mode.equals("dns", ignoreCase = true) && dnsDomain.isNotBlank()) "&mode=dns" else ""
         val dnsPart = if (dnsDomain.isNotBlank()) {
             val encodedDomain = URLEncoder.encode(dnsDomain.trim(), "UTF-8")
             val resolvers = dnsResolversProvider().take(24)
@@ -673,11 +674,11 @@ class SubscriptionService(
                 ""
             }
             val syncUrl = URLEncoder.encode("http://$serverPublicHost:$backendPort/dns/resolvers", "UTF-8")
-            "&dns_domain=$encodedDomain$resolversParam&dns_sync=$syncUrl"
+            "&dns_domain=$encodedDomain$resolversParam&dns_sync=$syncUrl&dns_auto_scan=1"
         } else {
             ""
         }
-        return "$base$dnsPart#$encodedName"
+        return "$base$modePart$dnsPart#$encodedName"
     }
 
     companion object {

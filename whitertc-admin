@@ -107,14 +107,18 @@ def cmd_add(args):
         days = int(days_str) if days_str.isdigit() else 30
         quota_str = input(f"{CLR_BOLD}Квота трафика в ГБ (0 или Enter для безлимита): {CLR_RESET}").strip()
         quota_gb = int(quota_str) if quota_str.isdigit() and int(quota_str) > 0 else None
+        mode_str = input(f"{CLR_BOLD}Режим (auto/dns) [auto]: {CLR_RESET}").strip().lower()
+        mode = "dns" if mode_str == "dns" else "auto"
     else:
         name = args[0]
         days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 30
         quota_gb = int(args[2]) if len(args) > 2 and args[2].isdigit() and int(args[2]) > 0 else None
+        mode = "dns" if len(args) > 3 and args[3].lower() == "dns" else "auto"
 
     quota_msg = f", квота: {quota_gb} GB" if quota_gb else ""
-    print(f"{CLR_CYAN}Создание клиента '{name}' на {days} дн{quota_msg}...{CLR_RESET}")
-    payload = {"type": "create_user", "name": name, "days": days}
+    mode_msg = ", режим: DNS" if mode == "dns" else ""
+    print(f"{CLR_CYAN}Создание клиента '{name}' на {days} дн{quota_msg}{mode_msg}...{CLR_RESET}")
+    payload = {"type": "create_user", "name": name, "days": days, "mode": mode}
     if quota_gb:
         payload["quotaGb"] = quota_gb
     res = send_rpc(payload)
