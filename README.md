@@ -65,7 +65,7 @@ In your module's `build.gradle.kts`:
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.13absolute.whitertc-core:core:1.0.2")
+            implementation("com.github.13absolute.whitertc-core:core:1.0.3")
         }
     }
 }
