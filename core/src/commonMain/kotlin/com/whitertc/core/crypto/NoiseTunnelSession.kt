@@ -246,6 +246,45 @@ class NoiseTunnelSession(
 
     fun resetReplayWindow() = resetReplayWindow(-1L)
 
+    /**
+     * Authenticates a `counter < 32` reconnect candidate when the transport layer
+     * (e.g. DNS stream `streamOffset=0, ackOffset=0`) detects a fresh client session
+     * even if the previous session sent fewer than 32 packets.
+     */
+    fun decryptReconnectCandidate(
+        buffer: BufferView,
+        frameOffset: Int,
+        frameLen: Int
+    ): Int = synchronized(lock) {
+        if (frameLen < CRYPTO_OVERHEAD) return ERR_TOO_SHORT
+        val counter = buffer.getLong(frameOffset + 4)
+        if (counter < 0L || counter >= 32L) return ERR_REPLAY
+
+        val nonce = ByteArray(12)
+        nonce[0] = recvNonceByte
+        for (i in 0..7) {
+            nonce[4 + i] = ((counter ushr (i * 8)) and 0xFF).toByte()
+        }
+
+        return try {
+            val plainLen = recvCipher.decrypt(
+                nonce = nonce,
+                buffer = buffer,
+                frameOffset = frameOffset + HEADER_SIZE,
+                frameLen = frameLen - HEADER_SIZE,
+                aadOffset = -1,
+                aadLen = 0
+            )
+            resetReplayWindow(counter)
+            sessionResynced = true
+            lastDecryptError = null
+            plainLen
+        } catch (e: Exception) {
+            lastDecryptError = "Reconnect cipher exception: ${e::class.simpleName}: ${e.message} (counter=$counter)"
+            ERR_CIPHER
+        }
+    }
+
     fun resetReplayWindow(counter: Long) = synchronized(lock) {
         replayBitmap.fill(0L)
         highestVerifiedCounter = counter

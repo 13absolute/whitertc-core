@@ -30,6 +30,7 @@ import com.whitertc.core.crypto.CryptoProvider
 import com.whitertc.core.crypto.NoiseTunnelSession
 import com.whitertc.core.protocol.CovertDtlsEngine
 import com.whitertc.core.protocol.MediaTrackProfile
+import com.whitertc.core.protocol.NetworkFlowHash
 import com.whitertc.core.protocol.PortHandshakeState
 import com.whitertc.core.protocol.Rfc7983Demux
 import com.whitertc.core.protocol.Rfc7983PacketType
@@ -56,6 +57,17 @@ import com.whitertc.core.transport.UdpSocketFactory
 import com.whitertc.core.connectivity.ConnectivityAssessment
 import com.whitertc.core.connectivity.DefaultNetworkConnectivityProber
 import com.whitertc.core.connectivity.NetworkConnectivityProber
+import com.whitertc.core.dns.DefaultDnsResolvers
+import com.whitertc.core.dns.DnsDomain
+import com.whitertc.core.dns.DnsLabelProfile
+import com.whitertc.core.dns.DnsResolverCache
+import com.whitertc.core.dns.DnsResolverCandidate
+import com.whitertc.core.dns.DnsResolverEndpoint
+import com.whitertc.core.dns.DnsResolverScanner
+import com.whitertc.core.dns.DnsResolverStatus
+import com.whitertc.core.dns.DnsResolverSync
+import com.whitertc.core.dns.DnsTunnelTransport
+import com.whitertc.core.dns.InMemoryDnsResolverCache
 import com.whitertc.core.transport.defaultUdpSocketFactory
 import com.whitertc.core.provider.RelayPacingProfile
 import com.whitertc.core.provider.RelayProviderRegistry
@@ -80,6 +92,7 @@ class WhiteTunnelEngine(
     private val socketFactory: UdpSocketFactory = defaultUdpSocketFactory(),
     val signalingResolver: SignalingResolver = DefaultSignalingResolver,
     val connectivityProber: NetworkConnectivityProber = DefaultNetworkConnectivityProber(socketFactory, tunDevice),
+    private val dnsResolverCache: DnsResolverCache = InMemoryDnsResolverCache,
     private val externalScope: CoroutineScope? = null
 ) {
     private val currentSessions = sessions.toMutableList()
@@ -121,6 +134,11 @@ class WhiteTunnelEngine(
 
     var activeChannels: List<UdpSocketChannel> = emptyList()
         private set
+
+    @Volatile
+    private var activeDnsTransport: DnsTunnelTransport? = null
+    private val isDnsTunnelMode: Boolean get() = activeDnsTransport?.isActive == true
+    private val hasActiveTransportPath: Boolean get() = activeChannels.isNotEmpty() || isDnsTunnelMode
 
     private var keepaliveJobs = listOf<Job>()
     private var activeTurnClients = listOf<TurnAllocationClient>()
@@ -245,7 +263,7 @@ class WhiteTunnelEngine(
         fecController.autoAdapt = profile.autoAdaptFec
 
         val connected = establishChannels()
-        if (!connected || activeChannels.isEmpty()) {
+        if (!connected || !hasActiveTransportPath) {
             _status.value = TunnelStatus.Error("Failed to connect channels to ${config.serverHost}")
             stop()
             return
@@ -258,10 +276,16 @@ class WhiteTunnelEngine(
             return
         }
 
-        val targetCount = config.targetChannelCount(currentUsedDirect)
+        val dnsSnap = activeDnsTransport?.snapshot()
+        val targetCount = if (isDnsTunnelMode) {
+            (dnsSnap?.activeSlots ?: config.parallelChannels).coerceAtLeast(1)
+        } else {
+            config.targetChannelCount(currentUsedDirect)
+        }
+        val activeCount = dnsSnap?.healthySlots ?: activeChannels.size
         val initialConnectedStats = TunnelStats(
-            pingMs = lastPingMs.load(),
-            activeChannels = activeChannels.size,
+            pingMs = dnsSnap?.averageRttMs ?: lastPingMs.load(),
+            activeChannels = activeCount,
             totalChannels = targetCount,
             channels = buildChannelTelemetryList(targetCount, ports)
         )
@@ -270,20 +294,36 @@ class WhiteTunnelEngine(
 
         val workers = mutableListOf(
             scope.launch { runTunToUdpWorker() },
-            scope.launch { runUdpToTunWorker() },
+            if (isDnsTunnelMode) {
+                scope.launch { runDnsInboundToTunWorker() }
+            } else {
+                scope.launch { runUdpToTunWorker() }
+            },
             scope.launch { runTelemetryReporter() },
             scope.launch { runStatsTicker() },
-            scope.launch { runUnderlayWatchdog() },
-            scope.launch { runChaffHeartbeatWorker() }
+            scope.launch { runUnderlayWatchdog() }
         )
 
-        if (isDirectWebRtc) {
+        if (!isDnsTunnelMode) {
+            workers.add(scope.launch { runChaffHeartbeatWorker() })
+        }
+
+        if (isDirectWebRtc && !isDnsTunnelMode) {
             workers.add(scope.launch { runConsentKeepalive() })
             workers.add(scope.launch { runRtcpFeedbackLoop() })
         }
 
         workerJobs.clear()
         workerJobs.addAll(workers)
+
+        if (config.hasDnsTunnelConfig && config.dnsSyncUrl.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+                runCatching {
+                    val domain = DnsDomain(config.dnsDomain)
+                    DnsResolverSync.syncOnce(config.dnsSyncUrl, domain, dnsResolverCache)
+                }
+            }
+        }
 
         startProgressiveExpansion()
     }
@@ -320,6 +360,10 @@ class WhiteTunnelEngine(
 
         keepaliveJobs.forEach { it.cancel() }
         keepaliveJobs = emptyList()
+
+        val dnsToClose = activeDnsTransport
+        activeDnsTransport = null
+        runCatching { dnsToClose?.close() }
 
         val clientsToClose = activeTurnClients
         val channelsToClose = activeChannels
@@ -369,7 +413,7 @@ class WhiteTunnelEngine(
         try {
             progressiveExpansionJob?.cancel()
             val success = establishChannels()
-            if (success && activeChannels.isNotEmpty()) {
+            if (success && hasActiveTransportPath) {
                 val tunReady = tunDevice?.onUnderlayReady() ?: true
                 if (!tunReady) {
                     return false
@@ -377,10 +421,15 @@ class WhiteTunnelEngine(
                 lastInboundPacketTimeMs.store(Clock.System.now().toEpochMilliseconds())
                 consecutiveWriteFailures.store(0)
                 val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
-                val targetCount = config.targetChannelCount(currentUsedDirect)
+                val dnsSnap = activeDnsTransport?.snapshot()
+                val targetCount = if (isDnsTunnelMode) {
+                    (dnsSnap?.activeSlots ?: config.parallelChannels).coerceAtLeast(1)
+                } else {
+                    config.targetChannelCount(currentUsedDirect)
+                }
                 val reconnectedStats = TunnelStats(
-                    pingMs = lastPingMs.load(),
-                    activeChannels = activeChannels.size,
+                    pingMs = dnsSnap?.averageRttMs ?: lastPingMs.load(),
+                    activeChannels = dnsSnap?.healthySlots ?: activeChannels.size,
                     totalChannels = targetCount,
                     channels = buildChannelTelemetryList(targetCount, ports)
                 )
@@ -587,6 +636,13 @@ class WhiteTunnelEngine(
         for (i in 0 until 64) {
             channelReconnecting[i].store(false)
         }
+
+        val explicitDnsMode = config.connectionMode.equals(WhiteRtcConfig.MODE_DNS, ignoreCase = true) ||
+            config.providerType.equals(WhiteRtcConfig.PROVIDER_DNS_TUNNEL, ignoreCase = true)
+        if (explicitDnsMode) {
+            return@withLock establishDnsTunnelLocked()
+        }
+
         val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
 
         val shouldTryDirect = !config.connectionMode.equals(WhiteRtcConfig.MODE_TURN, ignoreCase = true)
@@ -725,7 +781,21 @@ class WhiteTunnelEngine(
                 }
             }
 
-            if (res0 == null) return false
+            if (res0 == null) {
+                if (config.connectionMode.equals(WhiteRtcConfig.MODE_AUTO, ignoreCase = true) && config.hasDnsTunnelConfig) {
+                    WhiteLogger.w("WhiteTunnelEngine") {
+                        "[Routing Decision] Direct and TURN channels unavailable; falling back to Multi-Resolver DNS tunnel..."
+                    }
+                    return@withLock establishDnsTunnelLocked()
+                }
+                return@withLock false
+            }
+
+            // Ensure any previous DNS transport is closed when operating over Direct/TURN
+            activeDnsTransport?.let { oldDns ->
+                activeDnsTransport = null
+                runCatching { oldDns.close() }
+            }
 
             currentUsedDirect = useDirect
 
@@ -801,7 +871,137 @@ class WhiteTunnelEngine(
         }
     }
 
+    private suspend fun establishDnsTunnelLocked(): Boolean {
+        if (config.dnsDomain.isBlank()) {
+            _status.value = TunnelStatus.Error("DNS tunnel domain is not configured")
+            return false
+        }
+        val domain = try {
+            DnsDomain(config.dnsDomain)
+        } catch (e: IllegalArgumentException) {
+            _status.value = TunnelStatus.Error("Invalid DNS tunnel domain: ${e.message}")
+            return false
+        }
+
+        val configuredEndpoints = config.dnsResolvers.mapNotNull { DnsResolverEndpoint.parse(it) }
+        val cachedEndpoints = dnsResolverCache.load(domain.normalized)
+        val candidates = DefaultDnsResolvers.mergeCandidates(
+            configured = configuredEndpoints,
+            cached = cachedEndpoints,
+            systemResolvers = emptyList(),
+            includeSeedFallback = config.dnsAutoScan || (configuredEndpoints.isEmpty() && cachedEndpoints.isEmpty())
+        )
+        val maxSlots = config.parallelChannels.coerceIn(1, DnsTunnelTransport.MAX_RESOLVER_SLOTS)
+        val scanLimit = (maxSlots * 2).coerceAtLeast(DnsResolverScanner.DEFAULT_MAX_RESULTS)
+
+        val verifiedCandidates = if (config.dnsAutoScan) {
+            _status.value = TunnelStatus.Connecting("Scanning ${candidates.size} DNS resolvers for ${domain.normalized}...")
+            val scanner = DnsResolverScanner(socketFactory = socketFactory, tunDevice = tunDevice)
+            scanner.scan(
+                candidates = candidates,
+                tunnelDomain = domain,
+                sharedSecret = secretKeyBytes,
+                checkHijack = true,
+                maxVerified = scanLimit
+            ).also { found ->
+                if (found.isNotEmpty()) {
+                    dnsResolverCache.save(domain.normalized, found.map { it.endpoint })
+                }
+            }
+        } else {
+            candidates.take(scanLimit).map { ep ->
+                DnsResolverCandidate(
+                    endpoint = ep,
+                    status = DnsResolverStatus.VERIFIED,
+                    rttMs = 40L,
+                    ednsPayloadSize = 1232
+                )
+            }
+        }
+
+        if (verifiedCandidates.isEmpty()) {
+            WhiteLogger.w("WhiteTunnelEngine") { "No working DNS resolvers found for ${domain.normalized}" }
+            return false
+        }
+
+        val labelProfile = if (config.dnsStealthLabels) {
+            DnsLabelProfile.STEALTH_VARIABLE
+        } else {
+            DnsLabelProfile.STANDARD_57
+        }
+        val transport = DnsTunnelTransport(
+            tunnelDomain = domain,
+            sessionIndex = parseTunnelIp(config.tunnelSubnet),
+            resolverCandidates = verifiedCandidates,
+            socketFactory = socketFactory,
+            tunDevice = tunDevice,
+            labelProfile = labelProfile,
+            maxQps = config.dnsMaxQps
+        )
+        if (!transport.start(scope)) {
+            runCatching { transport.close() }
+            return false
+        }
+
+        val oldDns = activeDnsTransport
+        val oldChannels = activeChannels
+        val oldJobs = keepaliveJobs
+        val oldClients = activeTurnClients
+
+        activeDnsTransport = transport
+        activeChannels = emptyList()
+        keepaliveJobs = emptyList()
+        activeTurnClients = emptyList()
+        activeRtcpEngines = emptyList()
+        _activeDtlsEngines.clear()
+        currentUsedDirect = false
+        activeTier = TransportTier.TIER_DNS_TUNNEL
+
+        val profile = TransportProfileResolver.resolve(TransportTier.TIER_DNS_TUNNEL)
+        eatScheduler.applyProfile(profile)
+        eatScheduler.updateChannelCount(verifiedCandidates.size)
+        fecController.setMode(profile.defaultFecMode)
+        fecController.autoAdapt = profile.autoAdaptFec
+
+        // Send an initial encrypted heartbeat frame so the server registers this ClientSession immediately
+        val initBuf = BufferView.allocate(BUFFER_HEADROOM + TurnMuxFrame.HEADER_SIZE + 64)
+        TurnMuxFrame.writeHeader(
+            buffer = initBuf,
+            offset = BUFFER_HEADROOM,
+            frameType = TurnMuxFrame.TYPE_CHAFF_HEARTBEAT,
+            pathId = 0,
+            timestamp100us = TurnMuxFrame.nowTimestamp100us(),
+            pathSeqNum = 0L,
+            streamOrFlowId = 0,
+            flagsOrReserved = TurnMuxFrame.encodeFlags(TransportTier.TIER_DNS_TUNNEL),
+            seqOrOffset = 0L
+        )
+        val cipherLen = noiseSession.encryptInPlace(
+            buffer = initBuf,
+            payloadOffset = BUFFER_HEADROOM,
+            payloadLen = TurnMuxFrame.HEADER_SIZE
+        )
+        val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
+        val cipherBytes = ByteArray(cipherLen)
+        initBuf.getBytes(cipherOffset, cipherBytes, 0, cipherLen)
+        transport.enqueueOutboundFrame(cipherBytes)
+
+        val snap = transport.snapshot()
+        lastPingMs.store(snap.averageRttMs)
+
+        runCatching { oldDns?.close() }
+        oldJobs.forEach { it.cancel() }
+        oldChannels.forEach { runCatching { it.close() } }
+        if (oldClients.isNotEmpty()) {
+            scope.launch {
+                oldClients.forEach { runCatching { it.deallocate() } }
+            }
+        }
+        return true
+    }
+
     private fun startProgressiveExpansion() {
+        if (isDnsTunnelMode) return
         progressiveExpansionJob?.cancel()
         val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
         val targetCount = config.targetChannelCount(currentUsedDirect)
@@ -1234,7 +1434,11 @@ class WhiteTunnelEngine(
             delay(checkInterval)
             if (!isRunning.load() || isReconnecting.load()) continue
             val nowMs = Clock.System.now().toEpochMilliseconds()
-            val silenceDuration = nowMs - lastInboundPacketTimeMs.load()
+            val dnsLastRespMs = if (isDnsTunnelMode) {
+                activeDnsTransport?.snapshot()?.lastResponseEpochMs ?: 0L
+            } else 0L
+            val effectiveInboundMs = maxOf(lastInboundPacketTimeMs.load(), dnsLastRespMs)
+            val silenceDuration = nowMs - effectiveInboundMs
             val maxSilenceMs = config.consentTimeoutMs
             if (silenceDuration > maxSilenceMs) {
                 triggerAutoReconnect("Inbound silence ${silenceDuration}ms (threshold=${maxSilenceMs}ms)", seamless = false)
@@ -1367,8 +1571,9 @@ class WhiteTunnelEngine(
                 while (isRunning.load() && scope.isActive) {
                     attempts++
                     val reconnected = reconnect()
-                    if (reconnected && activeChannels.isNotEmpty()) {
-                        WhiteLogger.i("WhiteTunnelEngine") { "Successfully reconnected (${activeChannels.size} channels active)" }
+                    if (reconnected && hasActiveTransportPath) {
+                        val activeCount = activeDnsTransport?.snapshot()?.healthySlots ?: activeChannels.size
+                        WhiteLogger.i("WhiteTunnelEngine") { "Successfully reconnected ($activeCount channels active)" }
                         break
                     }
                     val backoff = (300L * attempts).coerceAtMost(2000L)
@@ -1430,6 +1635,40 @@ class WhiteTunnelEngine(
 
             bytesOut.addAndFetch(bytesRead.toLong())
             packetsOut.addAndFetch(1L)
+
+            val dnsTransport = activeDnsTransport
+            if (dnsTransport != null && dnsTransport.isActive) {
+                val flowHash = NetworkFlowHash.computeFiveTupleHash(buffer, IP_PAYLOAD_OFFSET, bytesRead)
+                val ts = TurnMuxFrame.nowTimestamp100us()
+                TurnMuxFrame.writeHeader(
+                    buffer = buffer,
+                    offset = BUFFER_HEADROOM,
+                    frameType = TurnMuxFrame.TYPE_L3_DATAGRAM,
+                    pathId = 0,
+                    timestamp100us = ts,
+                    pathSeqNum = 0L,
+                    streamOrFlowId = flowHash,
+                    flagsOrReserved = TurnMuxFrame.encodeFlags(TransportTier.TIER_DNS_TUNNEL),
+                    seqOrOffset = 0L
+                )
+                val totalPlainLen = TurnMuxFrame.HEADER_SIZE + bytesRead
+                val cipherLen = noiseSession.encryptInPlace(
+                    buffer = buffer,
+                    payloadOffset = BUFFER_HEADROOM,
+                    payloadLen = totalPlainLen
+                )
+                val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
+                val cipherBytes = ByteArray(cipherLen)
+                buffer.getBytes(cipherOffset, cipherBytes, 0, cipherLen)
+                var enqueued = dnsTransport.enqueueOutboundFrame(cipherBytes)
+                var backpressureSpins = 0
+                while (!enqueued && isRunning.load() && dnsTransport.isActive && backpressureSpins < 200) {
+                    delay(1)
+                    enqueued = dnsTransport.enqueueOutboundFrame(cipherBytes)
+                    backpressureSpins++
+                }
+                continue
+            }
 
             val currentChannels = activeChannels
             if (currentChannels.isEmpty()) continue
@@ -1607,6 +1846,43 @@ class WhiteTunnelEngine(
             }
         } finally {
             runCatching { multiplexer.close() }
+        }
+    }
+
+    private suspend fun runDnsInboundToTunWorker() {
+        while (isRunning.load() && scope.isActive) {
+            val transport = activeDnsTransport
+            if (transport == null || !transport.isActive) {
+                delay(15)
+                continue
+            }
+            val cipherBytes = try {
+                transport.inboundFrameChannel.receive()
+            } catch (_: Throwable) {
+                if (!isRunning.load() || !scope.isActive) break
+                delay(10)
+                continue
+            }
+            if (cipherBytes.size < NoiseTunnelSession.CRYPTO_OVERHEAD) continue
+
+            lastInboundPacketTimeMs.store(Clock.System.now().toEpochMilliseconds())
+            consecutiveWriteFailures.store(0)
+            bytesIn.addAndFetch(cipherBytes.size.toLong())
+            packetsIn.addAndFetch(1L)
+
+            val buf = BufferView.wrap(cipherBytes)
+            val plainLen = noiseSession.decryptInPlace(
+                buffer = buf,
+                frameOffset = 0,
+                frameLen = cipherBytes.size
+            )
+            if (plainLen >= TurnMuxFrame.HEADER_SIZE) {
+                dispatchDecryptedPacket(
+                    buffer = buf,
+                    plainOffset = NoiseTunnelSession.HEADER_SIZE,
+                    plainLen = plainLen
+                )
+            }
         }
     }
 
@@ -1953,8 +2229,13 @@ class WhiteTunnelEngine(
             lastOut = outNow
             lastTime = now
 
+            val dnsSnap = activeDnsTransport?.snapshot()
             val curChannels = activeChannels
-            val targetCount = config.targetChannelCount(currentUsedDirect)
+            val targetCount = if (dnsSnap != null) {
+                dnsSnap.activeSlots.coerceAtLeast(1)
+            } else {
+                config.targetChannelCount(currentUsedDirect)
+            }
             val ports = if (config.serverPorts.isNotEmpty()) config.serverPorts else listOf(config.serverPort)
 
             val speeds = HashMap<Int, Pair<Long, Long>>(targetCount)
@@ -1974,10 +2255,10 @@ class WhiteTunnelEngine(
                 bytesOut = outNow,
                 packetsIn = packetsIn.load(),
                 packetsOut = packetsOut.load(),
-                pingMs = lastPingMs.load(),
+                pingMs = dnsSnap?.averageRttMs ?: lastPingMs.load(),
                 downlinkBps = speedIn * 8L,
                 uplinkBps = speedOut * 8L,
-                activeChannels = curChannels.size,
+                activeChannels = dnsSnap?.healthySlots ?: curChannels.size,
                 totalChannels = targetCount,
                 channels = telemetryList
             )
@@ -1985,11 +2266,17 @@ class WhiteTunnelEngine(
             if (WhiteLogger.isDebugEnabled) {
                 val schedDiag = eatScheduler.snapshotDiag()
                 val seqDiag = "OoO=${flowSequencer.totalOutOfOrderBuffered.get()}, Gaps=${flowSequencer.totalGapTimeoutsTriggered.get()}, LateDup=${flowSequencer.totalLateDuplicates.get()}"
-                val modeStr = if (currentUsedDirect) "DIRECT" else "RELAY"
+                val modeStr = when {
+                    dnsSnap != null -> "DNS"
+                    currentUsedDirect -> "DIRECT"
+                    else -> "RELAY"
+                }
+                val activeCh = dnsSnap?.healthySlots ?: curChannels.size
+                val rttMs = dnsSnap?.averageRttMs ?: lastPingMs.load()
                 val upMbps = (speedOut * 8.0) / 1_000_000.0
                 val dnMbps = (speedIn * 8.0) / 1_000_000.0
                 WhiteLogger.d("NET-DIAG") {
-                    "[$modeStr] up=${(upMbps * 100).toLong() / 100.0}M, dn=${(dnMbps * 100).toLong() / 100.0}M, rtt=${lastPingMs.load()}ms, ch=${curChannels.size}/$targetCount | Sched: $schedDiag | Seq: $seqDiag"
+                    "[$modeStr] up=${(upMbps * 100).toLong() / 100.0}M, dn=${(dnMbps * 100).toLong() / 100.0}M, rtt=${rttMs}ms, ch=$activeCh/$targetCount | Sched: $schedDiag | Seq: $seqDiag"
                 }
             } else if (flowSequencer.totalOutOfOrderBuffered.get() > 0) {
                 WhiteLogger.i("WhiteTunnelEngine") {

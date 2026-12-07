@@ -99,7 +99,13 @@ data class IpcVpnConfig(
     val seamlessMigrationEnabled: Boolean,
     val directProbeIntervalMs: Long,
     val unreachableHosts: List<String>,
-    val reachableHosts: List<String>
+    val reachableHosts: List<String>,
+    val dnsDomain: String = "",
+    val dnsResolvers: List<String> = emptyList(),
+    val dnsStealthLabels: Boolean = false,
+    val dnsMaxQps: Double = 0.0,
+    val dnsAutoScan: Boolean = true,
+    val dnsSyncUrl: String = ""
 )
 
 @Serializable

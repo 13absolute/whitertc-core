@@ -26,11 +26,13 @@ actual class BufferView(val nioBuffer: ByteBuffer) {
     }
     actual fun getBytes(index: Int, dst: ByteArray, offset: Int, length: Int) {
         val dup = nioBuffer.duplicate()
+        dup.limit(dup.capacity())
         dup.position(index)
         dup.get(dst, offset, length)
     }
     actual fun putBytes(index: Int, src: ByteArray, offset: Int, length: Int): BufferView {
         val dup = nioBuffer.duplicate()
+        dup.limit(dup.capacity())
         dup.position(index)
         dup.put(src, offset, length)
         return this

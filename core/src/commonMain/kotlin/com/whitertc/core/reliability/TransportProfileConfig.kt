@@ -18,7 +18,10 @@ enum class TransportTier(val wireId: Byte) {
     TIER_BALANCED(0x03),
 
     /** Uncapped high-performance enterprise relay (5.0 MB/s = 40 Mbps, 128 KB burst). */
-    TIER_PERFORMANCE(0x04);
+    TIER_PERFORMANCE(0x04),
+
+    /** Multi-resolver UDP/53 DNS tunnel with stream-packing and internal ARQ. */
+    TIER_DNS_TUNNEL(0x05);
 
     companion object {
         fun fromWireId(id: Byte): TransportTier? = when (id.toInt() and 0x0F) {
@@ -26,6 +29,7 @@ enum class TransportTier(val wireId: Byte) {
             0x02 -> TIER_CONSTRAINED
             0x03 -> TIER_BALANCED
             0x04 -> TIER_PERFORMANCE
+            0x05 -> TIER_DNS_TUNNEL
             else -> null
         }
     }
@@ -186,10 +190,33 @@ object TransportProfileResolver {
         staleTimeoutNanos = 10_000_000_000L
     )
 
+    val DnsTunnelProfile = TransportProfileConfig(
+        tier = TransportTier.TIER_DNS_TUNNEL,
+        channelRateBps = 1_500_000.0, // ~12 Mbps aggregate target across up to 24 resolvers
+        bucketCapacityBytes = 32_768.0, // 32 KB burst for DNS stream ring buffer
+        deficitFloorBytes = -16_384.0,
+        rateFloorBps = 100_000.0,
+        rateCeilingBps = 2_000_000.0,
+        rateStepBps = 25_000.0,
+        safetyGamma = 0.90,
+        flowletQuantumBytes = 24_576, // 24 KB flowlet quantum suited for multi-resolver RTT variance
+        applyTrackSteering = false,
+        useClusters = false,
+        recommendedChannels = 16,
+        wireOverheadBytes = 44, // 16B TurnMuxFrame + 28B Noise (no RTP mimicry inside DNS)
+        mtu = WebRtcMimicFramer.RECOMMENDED_TUN_MTU,
+        defaultFecMode = TarotFecMode.DISABLED, // Selective-Repeat ARQ handles reliability inside DnsStreamSession
+        autoAdaptFec = false,
+        enableConsentKeepalive = false,
+        enableRtcpFeedback = false,
+        staleTimeoutNanos = 45_000_000_000L
+    )
+
     fun resolve(tier: TransportTier): TransportProfileConfig = when (tier) {
         TransportTier.TIER_DIRECT -> DirectWebRtcProfile
         TransportTier.TIER_CONSTRAINED -> ConstrainedRelayProfile
         TransportTier.TIER_BALANCED -> BalancedRelayProfile
         TransportTier.TIER_PERFORMANCE -> PerformanceRelayProfile
+        TransportTier.TIER_DNS_TUNNEL -> DnsTunnelProfile
     }
 }

@@ -9,6 +9,8 @@ import java.util.concurrent.atomic.AtomicLong
 import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.buffer.asBufferView
 import com.whitertc.core.crypto.NoiseTunnelSession
+import com.whitertc.core.dns.DnsProbeCodec
+import com.whitertc.core.dns.DnsStreamSession
 import com.whitertc.core.protocol.CovertDtlsEngine
 import com.whitertc.core.protocol.MediaTrackProfile
 import com.whitertc.core.protocol.PortHandshakeState
@@ -60,13 +62,22 @@ class ClientSession(
         perPortMimicFramers[portIndex.coerceIn(0, 63)]
     private val logger = LoggerFactory.getLogger(ClientSession::class.java)
     val endpoints = CopyOnWriteArrayList<ClientEndpoint>()
+    val dnsStream = DnsStreamSession(sessionIndex = tunnelIp)
+    val dnsLastSeenNanos = AtomicLong(0L)
 
     val totalBytesIn = AtomicLong(0L)
     val totalBytesOut = AtomicLong(0L)
     val totalPacketsIn = AtomicLong(0L)
     val totalPacketsOut = AtomicLong(0L)
     val lastSeenNanos: Long
-        get() = endpoints.maxOfOrNull { it.lastSeenNanos.get() } ?: 0L
+        get() = maxOf(endpoints.maxOfOrNull { it.lastSeenNanos.get() } ?: 0L, dnsLastSeenNanos.get())
+
+    val isDnsActive: Boolean
+        get() = activeTier == TransportTier.TIER_DNS_TUNNEL
+
+    fun onDnsActivity(nowNanos: Long = System.nanoTime()) {
+        dnsLastSeenNanos.set(nowNanos)
+    }
 
     @Volatile
     var activeTier: TransportTier = TransportTier.TIER_CONSTRAINED
@@ -314,6 +325,46 @@ class ClientSessionManager(
         for ((ip, secret) in keyRegistry) {
             if (!revokedKeys.contains(ip) && StunCodec.verifyMessageIntegrity(bufView, secret, pos, readable)) {
                 return ip to secret
+            }
+        }
+        return null
+    }
+
+    /**
+     * Handles an authenticated DNS resolver probe against registered client keys or default shared secret.
+     */
+    fun handleDnsProbe(queryPayload: ByteArray): ByteArray? {
+        if (!dynamicKeysConfigured && fallbackToDefaultSecret) {
+            DnsProbeCodec.handleProbeOnServer(queryPayload, defaultSharedSecret)?.let { return it }
+        }
+        for ((ip, secret) in keyRegistry) {
+            if (!revokedKeys.contains(ip)) {
+                DnsProbeCodec.handleProbeOnServer(queryPayload, secret)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Finds registered client session whose Noise key authenticates [cipherFrame]
+     * (used when a DNS client sends the default `10.8.0.2` sessionIndex).
+     */
+    fun findMatchingDnsSession(cipherFrame: ByteArray, length: Int = cipherFrame.size): ClientSession? {
+        if (length < NoiseTunnelSession.CRYPTO_OVERHEAD) return null
+        for ((ip, secret) in keyRegistry) {
+            if (revokedKeys.contains(ip)) continue
+            val probeNoise = NoiseTunnelSession.createServer(sharedSecret = secret, sessionIndex = ip)
+            val probeBuf = BufferView.wrap(cipherFrame.copyOf(length))
+            val plainLen = probeNoise.decryptInPlace(probeBuf, 0, length)
+            if (plainLen >= 0) {
+                return getOrCreateSession(ip)
+            }
+        }
+        if (!dynamicKeysConfigured && fallbackToDefaultSecret) {
+            val probeNoise = NoiseTunnelSession.createServer(sharedSecret = defaultSharedSecret, sessionIndex = 0x0A080002)
+            val probeBuf = BufferView.wrap(cipherFrame.copyOf(length))
+            if (probeNoise.decryptInPlace(probeBuf, 0, length) >= 0) {
+                return getOrCreateSession(0x0A080002)
             }
         }
         return null

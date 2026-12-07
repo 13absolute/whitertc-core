@@ -64,7 +64,9 @@ class SubscriptionService(
     var serverPublicHost: String,
     var serverPorts: List<Int>,
     var serverPrimaryPort: Int = serverPorts.firstOrNull() ?: 3478,
-    var backendPort: Int = 8085
+    var backendPort: Int = 8085,
+    var dnsDomain: String = "",
+    var dnsResolversProvider: () -> List<String> = { emptyList() }
 ) {
     private val logger = LoggerFactory.getLogger("SubscriptionService")
     private val secureRandom = SecureRandom()
@@ -661,7 +663,21 @@ class SubscriptionService(
     fun buildWhiteLink(name: String, secretHex: String): String {
         val encodedName = URLEncoder.encode(name, "UTF-8")
         val portsParam = serverPorts.joinToString(",")
-        return "white://$serverPublicHost:$serverPrimaryPort?ports=$portsParam&secret=$secretHex#$encodedName"
+        val base = "white://$serverPublicHost:$serverPrimaryPort?ports=$portsParam&secret=$secretHex"
+        val dnsPart = if (dnsDomain.isNotBlank()) {
+            val encodedDomain = URLEncoder.encode(dnsDomain.trim(), "UTF-8")
+            val resolvers = dnsResolversProvider().take(24)
+            val resolversParam = if (resolvers.isNotEmpty()) {
+                "&dns_resolvers=${URLEncoder.encode(resolvers.joinToString(","), "UTF-8")}"
+            } else {
+                ""
+            }
+            val syncUrl = URLEncoder.encode("http://$serverPublicHost:$backendPort/dns/resolvers", "UTF-8")
+            "&dns_domain=$encodedDomain$resolversParam&dns_sync=$syncUrl"
+        } else {
+            ""
+        }
+        return "$base$dnsPart#$encodedName"
     }
 
     companion object {

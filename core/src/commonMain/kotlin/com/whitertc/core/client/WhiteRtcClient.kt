@@ -19,6 +19,8 @@ import kotlinx.coroutines.sync.withLock
 import com.whitertc.core.config.WhiteRtcConfig
 import com.whitertc.core.connectivity.DefaultNetworkConnectivityProber
 import com.whitertc.core.connectivity.NetworkConnectivityProber
+import com.whitertc.core.dns.DnsResolverCache
+import com.whitertc.core.dns.InMemoryDnsResolverCache
 import com.whitertc.core.engine.TunnelStats
 import com.whitertc.core.engine.TunnelStatus
 import com.whitertc.core.engine.WhiteTunnelEngine
@@ -53,6 +55,7 @@ interface WhiteRtcClient : AutoCloseable {
             socketFactory: UdpSocketFactory = defaultUdpSocketFactory(),
             signalingResolver: SignalingResolver = DefaultSignalingResolver,
             connectivityProber: NetworkConnectivityProber = DefaultNetworkConnectivityProber(socketFactory, tunDevice),
+            dnsResolverCache: DnsResolverCache = InMemoryDnsResolverCache,
             externalScope: CoroutineScope? = null
         ): WhiteRtcClient {
             return WhiteRtcClientImpl(
@@ -62,6 +65,7 @@ interface WhiteRtcClient : AutoCloseable {
                 signalingResolver = signalingResolver,
                 connectivityProber = connectivityProber,
                 socketFactory = socketFactory,
+                dnsResolverCache = dnsResolverCache,
                 externalScope = externalScope
             )
         }
@@ -73,6 +77,7 @@ interface WhiteRtcClient : AutoCloseable {
             socketFactory: UdpSocketFactory = defaultUdpSocketFactory(),
             signalingResolver: SignalingResolver = DefaultSignalingResolver,
             connectivityProber: NetworkConnectivityProber = DefaultNetworkConnectivityProber(socketFactory, tunDevice),
+            dnsResolverCache: DnsResolverCache = InMemoryDnsResolverCache,
             externalScope: CoroutineScope? = null
         ): WhiteRtcClient {
             val parsedConfig = WhiteRtcConfig.fromUrl(url)
@@ -83,6 +88,7 @@ interface WhiteRtcClient : AutoCloseable {
                 socketFactory = socketFactory,
                 signalingResolver = signalingResolver,
                 connectivityProber = connectivityProber,
+                dnsResolverCache = dnsResolverCache,
                 externalScope = externalScope
             )
         }
@@ -97,6 +103,7 @@ private class WhiteRtcClientImpl(
     private val signalingResolver: SignalingResolver,
     private val connectivityProber: NetworkConnectivityProber,
     private val socketFactory: UdpSocketFactory,
+    private val dnsResolverCache: DnsResolverCache,
     private val externalScope: CoroutineScope?
 ) : WhiteRtcClient {
 
@@ -125,10 +132,12 @@ private class WhiteRtcClientImpl(
             val effectiveConfig = config
             var resolvedSessions = initialSessions
 
-            // 1. Resolve fast-start signaling session upfront ONLY if explicitly in TURN mode and none provided
-            val shouldResolveUpfront = effectiveConfig.connectionMode.equals(WhiteRtcConfig.MODE_TURN, ignoreCase = true)
+            val isDnsMode = effectiveConfig.connectionMode.equals(WhiteRtcConfig.MODE_DNS, ignoreCase = true) ||
+                effectiveConfig.providerType.equals(WhiteRtcConfig.PROVIDER_DNS_TUNNEL, ignoreCase = true)
+            val shouldResolveUpfront = !isDnsMode && effectiveConfig.connectionMode.equals(WhiteRtcConfig.MODE_TURN, ignoreCase = true)
             val registeredProvider = RelayProviderRegistry.get(effectiveConfig.providerType)
-            val canResolveRelay = effectiveConfig.providerType != WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC &&
+            val canResolveRelay = !isDnsMode &&
+                effectiveConfig.providerType != WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC &&
                 (effectiveConfig.signalingSource.isNotBlank() || (registeredProvider != null && registeredProvider.canHandle(effectiveConfig.signalingSource)))
             if (shouldResolveUpfront &&
                 resolvedSessions.isEmpty() &&
@@ -146,8 +155,10 @@ private class WhiteRtcClientImpl(
             }
 
             // 2. MTU negotiation & clamping
-            val isDirectWebRtc = effectiveConfig.providerType == WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC ||
-                (resolvedSessions.isEmpty() && !canResolveRelay)
+            val isDirectWebRtc = !isDnsMode && (
+                effectiveConfig.providerType == WhiteRtcConfig.PROVIDER_DIRECT_WEBRTC ||
+                    (resolvedSessions.isEmpty() && !canResolveRelay)
+                )
             val effectiveMtu = if (isDirectWebRtc) {
                 minOf(effectiveConfig.mtu, WebRtcMimicFramer.RECOMMENDED_TUN_MTU)
             } else {
@@ -163,6 +174,7 @@ private class WhiteRtcClientImpl(
                 signalingResolver = signalingResolver,
                 connectivityProber = connectivityProber,
                 socketFactory = socketFactory,
+                dnsResolverCache = dnsResolverCache,
                 externalScope = internalScope
             )
             currentEngine = engine

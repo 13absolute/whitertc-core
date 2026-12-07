@@ -31,25 +31,33 @@ data class WhiteRtcConfig(
     val fallbackOnAnyFailure: Boolean = false,
     val seamlessMigrationEnabled: Boolean = true,
     val unreachableHosts: List<String> = DEFAULT_UNREACHABLE_HOSTS,
-    val reachableHosts: List<String> = DEFAULT_REACHABLE_HOSTS
+    val reachableHosts: List<String> = DEFAULT_REACHABLE_HOSTS,
+    val dnsDomain: String = "",
+    val dnsResolvers: List<String> = emptyList(),
+    val dnsStealthLabels: Boolean = false,
+    val dnsMaxQps: Double = 0.0,
+    val dnsAutoScan: Boolean = true,
+    val dnsSyncUrl: String = ""
 ) {
     val serverPort: Int get() = serverPorts.firstOrNull() ?: 3478
     val directChannelCount: Int get() = if (serverPorts.size > 1) serverPorts.size else parallelChannels
     val relayChannelCount: Int get() = parallelChannels
     fun targetChannelCount(isDirect: Boolean): Int = if (isDirect) directChannelCount else relayChannelCount
+    val hasDnsTunnelConfig: Boolean get() = dnsDomain.isNotBlank()
 
     fun toIpcVpnConfig(): IpcVpnConfig {
         val registeredProvider = RelayProviderRegistry.get(providerType)
-        val canRelay = providerType != PROVIDER_DIRECT_WEBRTC && (
+        val isDnsMode = connectionMode.equals(MODE_DNS, ignoreCase = true) ||
+            providerType.equals(PROVIDER_DNS_TUNNEL, ignoreCase = true)
+        val canRelay = !isDnsMode && providerType != PROVIDER_DIRECT_WEBRTC && (
             signalingSource.isNotBlank() || (registeredProvider != null && registeredProvider.canHandle(signalingSource))
         )
-        val isDirect = !connectionMode.equals(MODE_TURN, ignoreCase = true) && !canRelay
-        val effectiveProvider = if (isDirect) {
-            PROVIDER_DIRECT_WEBRTC
-        } else if (providerType != PROVIDER_DIRECT_WEBRTC && providerType.isNotBlank()) {
-            providerType
-        } else {
-            PROVIDER_STANDARD_TURN
+        val isDirect = !isDnsMode && !connectionMode.equals(MODE_TURN, ignoreCase = true) && !canRelay
+        val effectiveProvider = when {
+            isDnsMode -> PROVIDER_DNS_TUNNEL
+            isDirect -> PROVIDER_DIRECT_WEBRTC
+            providerType != PROVIDER_DIRECT_WEBRTC && providerType.isNotBlank() -> providerType
+            else -> PROVIDER_STANDARD_TURN
         }
         return IpcVpnConfig(
             serverHost = serverHost,
@@ -70,6 +78,7 @@ data class WhiteRtcConfig(
             routingMode = when (connectionMode.lowercase()) {
                 MODE_DIRECT -> "direct"
                 MODE_TURN -> "relay"
+                MODE_DNS -> "dns"
                 else -> "template"
             },
             routingPreset = routingPreset,
@@ -79,7 +88,13 @@ data class WhiteRtcConfig(
             seamlessMigrationEnabled = seamlessMigrationEnabled,
             directProbeIntervalMs = directProbeIntervalMs,
             unreachableHosts = unreachableHosts,
-            reachableHosts = reachableHosts
+            reachableHosts = reachableHosts,
+            dnsDomain = dnsDomain,
+            dnsResolvers = dnsResolvers,
+            dnsStealthLabels = dnsStealthLabels,
+            dnsMaxQps = dnsMaxQps,
+            dnsAutoScan = dnsAutoScan,
+            dnsSyncUrl = dnsSyncUrl
         )
     }
 
@@ -123,6 +138,16 @@ data class WhiteRtcConfig(
             if (!turnUsername.isNullOrBlank()) queryParts.add("turnUser=${urlEncode(turnUsername)}")
             if (!turnPassword.isNullOrBlank()) queryParts.add("turnPass=${urlEncode(turnPassword)}")
         }
+        if (dnsDomain.isNotBlank()) {
+            queryParts.add("dns_domain=${urlEncode(dnsDomain)}")
+            if (dnsResolvers.isNotEmpty()) {
+                queryParts.add("dns_resolvers=${urlEncode(dnsResolvers.joinToString(","))}")
+            }
+            if (dnsStealthLabels) queryParts.add("dns_stealth=1")
+            if (dnsMaxQps > 0.0) queryParts.add("dns_max_qps=$dnsMaxQps")
+            if (!dnsAutoScan) queryParts.add("dns_auto_scan=0")
+            if (dnsSyncUrl.isNotBlank()) queryParts.add("dns_sync=${urlEncode(dnsSyncUrl)}")
+        }
 
         val base = "$SCHEME://$serverHost:$serverPort?${queryParts.joinToString("&")}"
         return if (includeNameFragment && !name.isNullOrBlank()) {
@@ -149,9 +174,11 @@ data class WhiteRtcConfig(
         const val PROVIDER_DIRECT_WEBRTC = "direct_webrtc"
         const val PROVIDER_STANDARD_TURN = "standard_turn"
         const val PROVIDER_VK_CALLS = "vk_calls"
+        const val PROVIDER_DNS_TUNNEL = "dns_tunnel"
         const val MODE_AUTO = "auto"
         const val MODE_DIRECT = "direct"
         const val MODE_TURN = "turn"
+        const val MODE_DNS = "dns"
         const val PRESET_ADAPTIVE = "adaptive"
         const val PRESET_DIRECT_ONLY = "direct"
         const val PRESET_RELAY_ONLY = "relay"
@@ -256,6 +283,16 @@ data class WhiteRtcConfig(
             val turnP = queryParams["turnPort"]?.toIntOrNull() ?: 3478
             val turnU = queryParams["turnUser"]
             val turnPass = queryParams["turnPass"]
+            val dnsDom = queryParams["dns_domain"] ?: ""
+            val dnsRes = queryParams["dns_resolvers"]
+                ?.split(",")
+                ?.map { it.trim() }
+                ?.filter { it.isNotEmpty() }
+                ?: emptyList()
+            val dnsStealth = queryParams["dns_stealth"] == "1" || queryParams["dns_stealth"] == "true"
+            val dnsQps = queryParams["dns_max_qps"]?.toDoubleOrNull() ?: 0.0
+            val dnsAuto = queryParams["dns_auto_scan"] != "0" && queryParams["dns_auto_scan"] != "false"
+            val dnsSync = queryParams["dns_sync"] ?: ""
 
             val effectiveName = fragmentName ?: queryParams["name"]?.ifBlank { null }
 
@@ -276,7 +313,13 @@ data class WhiteRtcConfig(
                 turnPassword = turnPass,
                 routingPreset = preset,
                 fallbackOnAnyFailure = fallbackAll,
-                seamlessMigrationEnabled = seamless
+                seamlessMigrationEnabled = seamless,
+                dnsDomain = dnsDom,
+                dnsResolvers = dnsRes,
+                dnsStealthLabels = dnsStealth,
+                dnsMaxQps = dnsQps,
+                dnsAutoScan = dnsAuto,
+                dnsSyncUrl = dnsSync
             )
         }
 

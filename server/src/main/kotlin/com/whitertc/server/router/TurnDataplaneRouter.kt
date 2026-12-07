@@ -26,6 +26,7 @@ import com.whitertc.core.protocol.StunCodec
 import com.whitertc.core.protocol.TurnMuxFrame
 import com.whitertc.core.protocol.TurnMuxTelemetryCodec
 import com.whitertc.core.protocol.MediaTrackProfile
+import com.whitertc.core.protocol.NetworkFlowHash
 import com.whitertc.core.protocol.WebRtcMediaFramer
 import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.protocol.createIceBindingSuccess
@@ -473,11 +474,8 @@ class TurnDataplaneRouter(
                         frameLen = recoveredCipher.capacity()
                     )
                     if (plainLen > 0) {
-                        dispatchDecryptedPacket(
+                        dispatchDecryptedFromDns(
                             session = session,
-                            ctx = ctx,
-                            sender = msg.sender(),
-                            hasChannelData = false,
                             buffer = recoveredCipher,
                             plainOffset = NoiseTunnelSession.HEADER_SIZE,
                             plainLen = plainLen
@@ -518,11 +516,8 @@ class TurnDataplaneRouter(
                     session.fecController.reset()
                     session.endpoints.removeIf { it.address != msg.sender() }
                 }
-                dispatchDecryptedPacket(
+                dispatchDecryptedFromDns(
                     session = session,
-                    ctx = ctx,
-                    sender = msg.sender(),
-                    hasChannelData = false,
                     buffer = bufView,
                     plainOffset = cipherOffset + NoiseTunnelSession.HEADER_SIZE,
                     plainLen = plainLen
@@ -578,11 +573,8 @@ class TurnDataplaneRouter(
                     frameLen = recoveredCipher.capacity()
                 )
                 if (plainLen > 0) {
-                    dispatchDecryptedPacket(
+                    dispatchDecryptedFromDns(
                         session = session,
-                        ctx = ctx,
-                        sender = msg.sender(),
-                        hasChannelData = deframed.hasChannelData,
                         buffer = recoveredCipher,
                         plainOffset = NoiseTunnelSession.HEADER_SIZE,
                         plainLen = plainLen
@@ -623,11 +615,8 @@ class TurnDataplaneRouter(
                 session.fecController.reset()
                 session.endpoints.removeIf { it.address != msg.sender() }
             }
-            dispatchDecryptedPacket(
+            dispatchDecryptedFromDns(
                 session = session,
-                ctx = ctx,
-                sender = msg.sender(),
-                hasChannelData = deframed.hasChannelData,
                 buffer = cipherSlice,
                 plainOffset = NoiseTunnelSession.HEADER_SIZE,
                 plainLen = plainLen
@@ -650,11 +639,8 @@ class TurnDataplaneRouter(
         }
     }
 
-    private fun dispatchDecryptedPacket(
+    internal fun dispatchDecryptedFromDns(
         session: ClientSession,
-        ctx: ChannelHandlerContext,
-        sender: InetSocketAddress,
-        hasChannelData: Boolean,
         buffer: BufferView,
         plainOffset: Int,
         plainLen: Int
@@ -711,15 +697,40 @@ class TurnDataplaneRouter(
                 }
             }
             TurnMuxFrame.TYPE_CHAFF_HEARTBEAT -> {
-                // Heartbeat / Comfort Noise packet: consumed for NAT keepalive and RTCP metrics without forwarding to TUN
+                enqueueDnsHeartbeatReply(session)
+                if (config.devMode) {
+                    writeDevLog("DNS-HB", "Received DNS heartbeat from tunnelIp=0x${Integer.toHexString(session.tunnelIp)}, queued reply")
+                }
             }
-            TurnMuxFrame.TYPE_STREAM_DATA, TurnMuxFrame.TYPE_STREAM_CTRL -> {
-                // Split-TCP stream frames retired: ignored in pure L3 flowlet tunnel mode
-            }
+            TurnMuxFrame.TYPE_STREAM_DATA, TurnMuxFrame.TYPE_STREAM_CTRL -> {}
         }
     }
 
-    private fun resolveTunnelIp(sessionIndex: Int): Int {
+    private fun enqueueDnsHeartbeatReply(session: ClientSession) {
+        val buf = BufferView.allocate(BUFFER_HEADROOM + TurnMuxFrame.HEADER_SIZE + 16)
+        TurnMuxFrame.writeHeader(
+            buffer = buf,
+            offset = BUFFER_HEADROOM,
+            frameType = TurnMuxFrame.TYPE_CHAFF_HEARTBEAT,
+            pathId = 0,
+            timestamp100us = TurnMuxFrame.nowTimestamp100us(),
+            pathSeqNum = 0L,
+            streamOrFlowId = 0,
+            flagsOrReserved = TurnMuxFrame.encodeFlags(session.activeTier),
+            seqOrOffset = 0L
+        )
+        val cipherLen = session.noiseSession.encryptInPlace(
+            buffer = buf,
+            payloadOffset = BUFFER_HEADROOM,
+            payloadLen = TurnMuxFrame.HEADER_SIZE
+        )
+        val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
+        val cipherBytes = ByteArray(cipherLen)
+        buf.getBytes(cipherOffset, cipherBytes, 0, cipherLen)
+        session.dnsStream.enqueueFrame(cipherBytes)
+    }
+
+    internal fun resolveTunnelIp(sessionIndex: Int): Int {
         val subnetPrefix = 0x0A080000
         val isSubnet10_8 = (sessionIndex and 0xFFFFFF00.toInt()) == subnetPrefix
         val host = sessionIndex and 0xFF
@@ -790,10 +801,12 @@ class TurnDataplaneRouter(
                 LockSupport.parkNanos(1_000_000L)
                 continue
             }
+            tunBuffer.limit(tunBuffer.capacity())
 
             bytesOut.addAndGet(readBytes.toLong())
             packetsOut.incrementAndGet()
 
+            try {
             val dstIp = if (readBytes >= 20) {
                 tunBuffer.getInt(IP_PAYLOAD_OFFSET + 16)
             } else {
@@ -801,6 +814,48 @@ class TurnDataplaneRouter(
             }
 
             val session = sessionManager.getSession(dstIp) ?: sessionManager.getSession(DEFAULT_CLIENT_IP)
+            if (session != null && session.isDnsActive) {
+                if (readBytes >= 20 && session.tunnelIp != DEFAULT_CLIENT_IP && dstIp == session.tunnelIp) {
+                    StatelessNat44.translateDestIp(
+                        buffer = tunBuffer.asBufferView(),
+                        ipOffset = IP_PAYLOAD_OFFSET,
+                        totalPacketLen = readBytes,
+                        oldIp = session.tunnelIp,
+                        newIp = DEFAULT_CLIENT_IP
+                    )
+                }
+                val flowHash = NetworkFlowHash.computeFiveTupleHash(
+                    tunBuffer.asBufferView(),
+                    IP_PAYLOAD_OFFSET,
+                    readBytes
+                )
+                TurnMuxFrame.writeHeader(
+                    buffer = tunBuffer.asBufferView(),
+                    offset = BUFFER_HEADROOM,
+                    frameType = TurnMuxFrame.TYPE_L3_DATAGRAM,
+                    pathId = 0,
+                    timestamp100us = TurnMuxFrame.nowTimestamp100us(),
+                    pathSeqNum = 0L,
+                    streamOrFlowId = flowHash,
+                    flagsOrReserved = TurnMuxFrame.encodeFlags(session.activeTier),
+                    seqOrOffset = 0L
+                )
+                val totalPlainLen = TurnMuxFrame.HEADER_SIZE + readBytes
+                val tunView = tunBuffer.asBufferView()
+                val cipherLen = session.noiseSession.encryptInPlace(
+                    buffer = tunView,
+                    payloadOffset = BUFFER_HEADROOM,
+                    payloadLen = totalPlainLen
+                )
+                val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
+                val cipherBytes = ByteArray(cipherLen)
+                tunView.getBytes(cipherOffset, cipherBytes, 0, cipherLen)
+                session.dnsStream.enqueueFrame(cipherBytes)
+                session.totalBytesOut.addAndGet(cipherLen.toLong())
+                session.totalPacketsOut.incrementAndGet()
+                continue
+            }
+
             if (session != null && session.endpoints.isNotEmpty()) {
 
                 if (readBytes >= 20 && session.tunnelIp != DEFAULT_CLIENT_IP && dstIp == session.tunnelIp) {
@@ -983,6 +1038,9 @@ class TurnDataplaneRouter(
                     maybeSendServerTelemetry(session, telemBuffer)
                     emitServerDiagLine(session)
                 }
+            }
+            } catch (t: Throwable) {
+                logger.error("Error dispatching TUN packet (len={}): {}", readBytes, t.message, t)
             }
         }
     }

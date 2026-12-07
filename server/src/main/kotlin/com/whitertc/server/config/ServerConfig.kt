@@ -26,7 +26,11 @@ data class ServerJsonConfig(
     val workerThreads: Int? = null,
     val sessionInactivityTimeoutMs: Long? = null,
     val devMode: Boolean? = null,
-    val devLogPath: String? = null
+    val devLogPath: String? = null,
+    val dnsEnabled: Boolean? = null,
+    val dnsPort: Int? = null,
+    val dnsDomain: String? = null,
+    val dnsEnableTcp: Boolean? = null
 )
 
 data class ServerConfig(
@@ -45,7 +49,11 @@ data class ServerConfig(
     val devMode: Boolean = System.getenv("WHITE_PROXY_DEV_MODE")?.lowercase() in listOf("true", "1", "yes"),
     val devLogPath: String = System.getenv("WHITE_PROXY_DEV_LOG") ?: "/opt/whitertc/data/dev.log",
     val httpPort: Int = System.getenv("WHITE_PROXY_HTTP_PORT")?.toIntOrNull() ?: 8089,
-    val httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: (if (devMode) "0.0.0.0" else "127.0.0.1")
+    val httpHost: String = System.getenv("WHITE_PROXY_HTTP_HOST") ?: (if (devMode) "0.0.0.0" else "127.0.0.1"),
+    val dnsDomain: String = System.getenv("WHITE_PROXY_DNS_DOMAIN")?.trim().orEmpty(),
+    val dnsEnabled: Boolean = (System.getenv("WHITE_PROXY_DNS_ENABLED")?.lowercase() in listOf("true", "1", "yes")) || dnsDomain.isNotBlank(),
+    val dnsPort: Int = System.getenv("WHITE_PROXY_DNS_PORT")?.toIntOrNull() ?: 53,
+    val dnsEnableTcp: Boolean = System.getenv("WHITE_PROXY_DNS_TCP")?.lowercase() !in listOf("false", "0", "no")
 ) {
     constructor(
         listenPort: Int,
@@ -249,6 +257,15 @@ data class ServerConfig(
                 ?: System.getenv("WHITE_PROXY_DEV_LOG")
                 ?: "/opt/whitertc/data/dev.log"
 
+            val dnsDomain = (json.dnsDomain ?: System.getenv("WHITE_PROXY_DNS_DOMAIN") ?: "").trim()
+            val dnsEnabled = json.dnsEnabled
+                ?: ((System.getenv("WHITE_PROXY_DNS_ENABLED")?.lowercase() in listOf("true", "1", "yes")) || dnsDomain.isNotBlank())
+            val dnsPort = json.dnsPort
+                ?: System.getenv("WHITE_PROXY_DNS_PORT")?.toIntOrNull()
+                ?: 53
+            val dnsEnableTcp = json.dnsEnableTcp
+                ?: (System.getenv("WHITE_PROXY_DNS_TCP")?.lowercase() !in listOf("false", "0", "no"))
+
             return ServerConfig(
                 publicHost = publicHost,
                 listenPorts = resolvedPorts,
@@ -265,7 +282,11 @@ data class ServerConfig(
                 httpPort = httpPort,
                 httpHost = httpHost,
                 devMode = devMode,
-                devLogPath = devLogPath
+                devLogPath = devLogPath,
+                dnsDomain = dnsDomain,
+                dnsEnabled = dnsEnabled,
+                dnsPort = dnsPort,
+                dnsEnableTcp = dnsEnableTcp
             )
         }
 

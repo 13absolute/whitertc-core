@@ -20,6 +20,7 @@ import com.whitertc.backend.rpc.AdminRpcRequest
 import com.whitertc.backend.rpc.AdminRpcResponse
 import com.whitertc.backend.rpc.UserStatus
 import com.whitertc.backend.service.DeviceSubscriptionResult
+import com.whitertc.backend.service.DnsResolverCatalogService
 import com.whitertc.backend.service.SubscriptionService
 import com.whitertc.backend.system.SystemMetricsHelper
 import com.whitertc.backend.telegram.TelegramBotService
@@ -38,7 +39,7 @@ fun main(args: Array<String>) {
     val dbPath = System.getenv("DB_PATH") ?: "./data/white_proxy.db"
 
     val portsStr = System.getenv("WHITE_PROXY_PORTS") ?: System.getenv("SERVER_PORTS") ?: "3478,3479,3480,3481,3482,3483,3484,3485"
-    val serverPorts = portsStr.split(",").mapNotNull { it.trim().toIntOrNull() }.filter { it in 1..65535 }
+    val serverPorts = parsePortExpression(portsStr)
     val primaryPort = serverPorts.firstOrNull() ?: 3478
 
     logger.info("Initializing WhiteRTC Backend Control Plane...")
@@ -49,12 +50,18 @@ fun main(args: Array<String>) {
     DatabaseFactory.init(dbPath)
 
     val coreClient = CoreRpcClient(coreRpcUrl = coreRpcUrl, coreSecret = coreSecret)
+    val dnsDomain = System.getenv("WHITE_PROXY_DNS_DOMAIN")?.trim().orEmpty()
+    val dnsCatalogService = DnsResolverCatalogService(dnsDomain = dnsDomain)
+    dnsCatalogService.startBackgroundRefresh()
+
     val subscriptionService = SubscriptionService(
         coreClient = coreClient,
         serverPublicHost = publicHost,
         serverPrimaryPort = primaryPort,
         serverPorts = serverPorts,
-        backendPort = port
+        backendPort = port,
+        dnsDomain = dnsDomain,
+        dnsResolversProvider = { dnsCatalogService.currentSnapshot().resolvers }
     )
 
     val telegramBot = TelegramBotService(subscriptionService)
@@ -67,11 +74,17 @@ fun main(args: Array<String>) {
         logger.info("Shutting down WhiteRTC Backend Control Plane...")
         telegramBot.stop()
         statsWorker.stop()
+        dnsCatalogService.close()
         DatabaseFactory.close()
     })
 
     embeddedServer(Netty, port = port, host = "0.0.0.0") {
         routing {
+            get("/dns/resolvers") {
+                val snapshot = dnsCatalogService.currentSnapshot()
+                call.respondText(Json.encodeToString(snapshot), ContentType.Application.Json)
+            }
+
             get("/sub/{token}") {
                 val token = call.parameters["token"]
                 if (token.isNullOrBlank()) {
@@ -219,4 +232,27 @@ fun main(args: Array<String>) {
             }
         }
     }.start(wait = true)
+}
+
+/** Parses comma-separated ports and inclusive `start-end` ranges from env config. */
+private fun parsePortExpression(expr: String): List<Int> {
+    return expr.split(",")
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .flatMap { item ->
+            if (item.contains("-")) {
+                val parts = item.split("-").map { it.trim() }
+                val start = parts.getOrNull(0)?.toIntOrNull()
+                val end = parts.getOrNull(1)?.toIntOrNull()
+                if (start != null && end != null && start in 1..65535 && end in 1..65535 && start <= end) {
+                    (start..end).toList()
+                } else {
+                    emptyList()
+                }
+            } else {
+                val port = item.toIntOrNull()
+                if (port != null && port in 1..65535) listOf(port) else emptyList()
+            }
+        }
+        .distinct()
 }

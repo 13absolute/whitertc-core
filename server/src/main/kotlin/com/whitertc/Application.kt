@@ -17,10 +17,13 @@ import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import com.whitertc.core.dns.DnsDomain
 import com.whitertc.core.rpc.CoreRpcRequest
 import com.whitertc.core.rpc.CoreRpcResponse
 import com.whitertc.server.config.ServerConfig
+import com.whitertc.server.net.DnsServer
 import com.whitertc.server.net.TurnEpollServer
+import com.whitertc.server.router.DnsDataplaneAdapter
 import com.whitertc.server.router.TurnDataplaneRouter
 import com.whitertc.server.session.ClientSessionManager
 import com.whitertc.server.test.TwampUdpReflector
@@ -70,6 +73,28 @@ fun main(args: Array<String>) {
         router.processInboundPacket(ctx, msg)
     }
 
+    var dnsServer: DnsServer? = null
+    if (config.dnsEnabled && config.dnsDomain.isNotBlank()) {
+        try {
+            val dnsDomain = DnsDomain(config.dnsDomain)
+            val dnsAdapter = DnsDataplaneAdapter(dnsDomain, sessionManager, router)
+            dnsServer = DnsServer(
+                listenPort = config.dnsPort,
+                enableTcp = config.dnsEnableTcp,
+                workerThreads = config.workerThreads
+            ).apply {
+                start { queryBytes -> dnsAdapter.processDnsQuery(queryBytes) }
+            }
+            logger.info(
+                "DNS tunnel listener active on port {} for domain {}",
+                dnsServer.actualUdpPort,
+                dnsDomain.normalized
+            )
+        } catch (e: Exception) {
+            logger.error("Failed to start DNS tunnel listener on port ${config.dnsPort}: ${e.message}", e)
+        }
+    }
+
     var ktorServer: io.ktor.server.engine.EmbeddedServer<*, *>? = null
     var twampReflector: TwampUdpReflector? = null
 
@@ -81,6 +106,7 @@ fun main(args: Array<String>) {
         logger.info("Shutting down WhiteRTC server...")
         try { twampReflector?.close() } catch (_: Exception) {}
         try { ktorServer?.stop(1000, 2000) } catch (_: Exception) {}
+        try { dnsServer?.close() } catch (_: Exception) {}
         epollServer.close()
         router.close()
     })
