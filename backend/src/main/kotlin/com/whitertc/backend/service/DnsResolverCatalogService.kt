@@ -42,12 +42,13 @@ class DnsResolverCatalogService(
 ) : AutoCloseable {
 
     companion object {
-        const val DEFAULT_REFRESH_INTERVAL_MS = 6L * 3600L * 1000L
-        const val MAX_DISTRIBUTED_RESOLVERS = 48
-        const val MAX_CANDIDATES_TO_PROBE = 120
+        const val DEFAULT_REFRESH_INTERVAL_MS = 24L * 3600L * 1000L
+        const val MAX_DISTRIBUTED_RESOLVERS = 100
+        const val MAX_CANDIDATES_TO_PROBE = 250
 
         val DEFAULT_FEED_URLS = listOf(
-            "https://raw.githubusercontent.com/trickest/resolvers/main/resolvers-trusted.txt"
+            "https://raw.githubusercontent.com/trickest/resolvers/main/resolvers-trusted.txt",
+            "https://public-dns.info/nameserver/nameservers.txt"
         )
     }
 

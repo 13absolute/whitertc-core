@@ -883,14 +883,16 @@ class WhiteTunnelEngine(
             return false
         }
 
+        val deadSet = dnsResolverCache.deadEndpoints(domain.normalized)
         val configuredEndpoints = config.dnsResolvers.mapNotNull { DnsResolverEndpoint.parse(it) }
+            .filterNot { it in deadSet }
         val cachedEndpoints = dnsResolverCache.load(domain.normalized)
         val candidates = DefaultDnsResolvers.mergeCandidates(
             configured = configuredEndpoints,
             cached = cachedEndpoints,
             systemResolvers = emptyList(),
             includeSeedFallback = config.dnsAutoScan || (configuredEndpoints.isEmpty() && cachedEndpoints.isEmpty())
-        )
+        ).filterNot { it in deadSet }
         val maxSlots = config.parallelChannels.coerceIn(1, DnsTunnelTransport.MAX_RESOLVER_SLOTS)
         val scanLimit = (maxSlots * 2).coerceAtLeast(DnsResolverScanner.DEFAULT_MAX_RESULTS)
 
@@ -904,9 +906,14 @@ class WhiteTunnelEngine(
                 checkHijack = true,
                 maxVerified = scanLimit
             ).also { found ->
-                if (found.isNotEmpty()) {
-                    dnsResolverCache.save(domain.normalized, found.map { it.endpoint })
-                }
+                val foundSet = found.map { it.endpoint }.toSet()
+                val failed = candidates.filterNot { it in foundSet }
+                dnsResolverCache.recordProbeResults(
+                    domain = domain.normalized,
+                    successes = found,
+                    failures = failed,
+                    nowEpochMs = Clock.System.now().toEpochMilliseconds()
+                )
             }
         } else {
             candidates.take(scanLimit).map { ep ->
@@ -948,9 +955,39 @@ class WhiteTunnelEngine(
         val oldJobs = keepaliveJobs
         val oldClients = activeTurnClients
 
+        val verifiedSet = verifiedCandidates.map { it.endpoint }.toSet()
+        val bgProbePool = candidates.filterNot { it in verifiedSet }.toMutableList()
+        val bgProbeJob = scope.launch {
+            val scanner = DnsResolverScanner(socketFactory = socketFactory, tunDevice = tunDevice)
+            var cursor = 0
+            while (isActive && activeDnsTransport === transport && bgProbePool.isNotEmpty()) {
+                delay(45_000L)
+                if (!isActive || activeDnsTransport !== transport) break
+                val deadNow = dnsResolverCache.deadEndpoints(domain.normalized)
+                val nextEp = bgProbePool.getOrNull(cursor % bgProbePool.size)
+                cursor++
+                if (nextEp == null || nextEp in deadNow) continue
+                val res = runCatching {
+                    scanner.scan(
+                        candidates = listOf(nextEp),
+                        tunnelDomain = domain,
+                        sharedSecret = secretKeyBytes,
+                        checkHijack = true,
+                        maxVerified = 1
+                    )
+                }.getOrDefault(emptyList())
+                dnsResolverCache.recordProbeResults(
+                    domain = domain.normalized,
+                    successes = res,
+                    failures = if (res.isEmpty()) listOf(nextEp) else emptyList(),
+                    nowEpochMs = Clock.System.now().toEpochMilliseconds()
+                )
+            }
+        }
+
         activeDnsTransport = transport
         activeChannels = emptyList()
-        keepaliveJobs = emptyList()
+        keepaliveJobs = listOf(bgProbeJob)
         activeTurnClients = emptyList()
         activeRtcpEngines = emptyList()
         _activeDtlsEngines.clear()
