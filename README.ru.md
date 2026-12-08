@@ -65,7 +65,7 @@ dependencyResolutionManagement {
 kotlin {
     sourceSets {
         commonMain.dependencies {
-            implementation("com.github.13absolute.whitertc-core:core:1.0.4")
+            implementation("com.github.13absolute.whitertc-core:core:1.0.5")
         }
     }
 }
