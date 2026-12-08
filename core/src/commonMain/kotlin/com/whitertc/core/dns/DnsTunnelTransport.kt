@@ -295,43 +295,9 @@ class DnsTunnelTransport(
 
                 if (WhiteLogger.isDebugEnabled && nowNanos - lastDiagLogNanos >= 2_000_000_000L) {
                     lastDiagLogNanos = nowNanos
-                    val snap = snapshot()
-                    val mux = streamSession.diagSnapshot()
-                    WhiteLogger.d("DNS-DIAG") {
-                        "slots=${snap.healthySlots}/${snap.activeSlots}, rtt=${snap.averageRttMs}ms, " +
-                            "sent=${snap.queriesSent}, recv=${snap.responsesReceived}, " +
-                            "rxFrames=${snap.rxFrames}, rcodeErr=${snap.rcodeErrors}, " +
-                            "timeouts=${snap.timeouts}, pendingOut=${mux.pendingSendBytes}B, " +
-                            "mux=(fresh=${mux.freshSent}, retx=${mux.retxSent}, poll=${mux.pollsSent}, inFlight=${mux.inFlightSegments})"
-                    }
-                    if (nowNanos - lastSlotsLogNanos >= 4_000_000_000L) {
-                        lastSlotsLogNanos = nowNanos
-                        val slotsLine = buildString(512) {
-                            for (s in snapshotSlots) {
-                                if (isNotEmpty()) append(' ')
-                                val st = s.cc.state.shortCode
-                                val tierChar = when (s.tier) {
-                                    SlotTelemetry.TIER_A -> 'A'
-                                    SlotTelemetry.TIER_B -> 'B'
-                                    else -> 'C'
-                                }
-                                append('[')
-                                append(s.index)
-                                append(']')
-                                append(s.endpoint.host)
-                                append(':').append(st).append('-').append(tierChar)
-                                append("(s=").append(s.totalSent)
-                                append(",ok=").append(s.totalSuccess)
-                                append(",to=").append(s.totalTimeouts)
-                                append(",e=").append(s.totalErrors)
-                                append(",q=").append(s.cc.rateQps.toInt())
-                                append(",c=").append(s.cwnd)
-                                append(",r=").append(s.ewmaRttMs)
-                                append(')')
-                            }
-                        }
-                        WhiteLogger.d("DNS-SLOTS") { slotsLine }
-                    }
+                    val emitSlots = nowNanos - lastSlotsLogNanos >= 4_000_000_000L
+                    if (emitSlots) lastSlotsLogNanos = nowNanos
+                    logIoDiagnostics(snapshotSlots, emitSlots)
                 }
 
                 val selectTimeoutMs = if (streamSession.pendingSendBytes() > 0 || remoteMoreData || pipelinePollsRemaining > 0) 1L else 5L
@@ -352,6 +318,44 @@ class DnsTunnelTransport(
         } finally {
             runCatching { multiplexer.close() }
         }
+    }
+
+    private fun logIoDiagnostics(snapshotSlots: List<ResolverSlot>, emitSlots: Boolean) {
+        val snap = snapshot()
+        val mux = streamSession.diagSnapshot()
+        WhiteLogger.d("DNS-DIAG") {
+            "slots=${snap.healthySlots}/${snap.activeSlots}, rtt=${snap.averageRttMs}ms, " +
+                "sent=${snap.queriesSent}, recv=${snap.responsesReceived}, " +
+                "rxFrames=${snap.rxFrames}, rcodeErr=${snap.rcodeErrors}, " +
+                "timeouts=${snap.timeouts}, pendingOut=${mux.pendingSendBytes}B, " +
+                "mux=(fresh=${mux.freshSent}, retx=${mux.retxSent}, poll=${mux.pollsSent}, inFlight=${mux.inFlightSegments})"
+        }
+        if (!emitSlots) return
+        val slotsLine = buildString(512) {
+            for (s in snapshotSlots) {
+                if (isNotEmpty()) append(' ')
+                val st = s.cc.state.shortCode
+                val tierChar = when (s.tier) {
+                    SlotTelemetry.TIER_A -> 'A'
+                    SlotTelemetry.TIER_B -> 'B'
+                    else -> 'C'
+                }
+                append('[')
+                append(s.index)
+                append(']')
+                append(s.endpoint.host)
+                append(':').append(st).append('-').append(tierChar)
+                append("(s=").append(s.totalSent)
+                append(",ok=").append(s.totalSuccess)
+                append(",to=").append(s.totalTimeouts)
+                append(",e=").append(s.totalErrors)
+                append(",q=").append(s.cc.rateQps.toInt())
+                append(",c=").append(s.cwnd)
+                append(",r=").append(s.ewmaRttMs)
+                append(')')
+            }
+        }
+        WhiteLogger.d("DNS-SLOTS") { slotsLine }
     }
 
     private fun drainSlotResponses(
