@@ -19,6 +19,7 @@ import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.concurrency.synchronized
 import com.whitertc.core.logging.WhiteLogger
 import com.whitertc.core.time.monotonicNanos
+import com.whitertc.core.transport.MultipathSocketMultiplexer
 import com.whitertc.core.transport.SocketEndpoint
 import com.whitertc.core.transport.UdpSocketChannel
 import com.whitertc.core.transport.UdpSocketFactory
@@ -134,9 +135,11 @@ class DnsTunnelTransport(
     private val slots = ArrayList<ResolverSlot>(MAX_RESOLVER_SLOTS)
     private val reserveQueue = ArrayDeque<DnsResolverCandidate>()
     private val pendingEvictions = ArrayList<ResolverSlot>()
+    private val evictionSignals = Channel<Unit>(capacity = Channel.CONFLATED)
     private val slotsLock = Any()
     private var slotsDirty = true
     private var ioJob: Job? = null
+    private var replaceJob: Job? = null
 
     private val nextQueryId = AtomicInt(Random.nextInt(1, 0x7FFF))
     private val nextPollNonce = AtomicInt(Random.nextInt())
@@ -213,6 +216,9 @@ class DnsTunnelTransport(
                 "(domain=${tunnelDomain.normalized}, maxUplink=${maxUplinkBytes}B, maxQps=$maxQps)"
         }
 
+        replaceJob = scope.launch(Dispatchers.IO) {
+            runReplacementLoop()
+        }
         ioJob = scope.launch(Dispatchers.IO) {
             runIoLoop()
         }
@@ -260,64 +266,84 @@ class DnsTunnelTransport(
         )
     }
 
-    private suspend fun runIoLoop() {
+    private class IoLoopState(
+        val recvBuf: BufferView,
+        val rawScratch: ByteArray,
+        var lastDiagLogNanos: Long,
+        var lastSlotsLogNanos: Long,
+        var lastTierRebalanceNanos: Long,
+        var cachedSnapshot: List<ResolverSlot>,
+        var cachedChannels: List<UdpSocketChannel>
+    )
+
+    private fun runIoLoop() {
         val multiplexer = socketFactory.createMultiplexer()
-        val recvBuf = BufferView.allocateDirect(RECV_SLOT_BUFFER_SIZE)
-        val rawScratch = ByteArray(RECV_SLOT_BUFFER_SIZE)
-        var lastDiagLogNanos = monotonicNanos()
-        var lastSlotsLogNanos = lastDiagLogNanos
-        var lastTierRebalanceNanos = 0L
-        var cachedSnapshot: List<ResolverSlot> = emptyList()
-        var cachedChannels: List<UdpSocketChannel> = emptyList()
-
+        val now = monotonicNanos()
+        val state = IoLoopState(
+            recvBuf = BufferView.allocateDirect(RECV_SLOT_BUFFER_SIZE),
+            rawScratch = ByteArray(RECV_SLOT_BUFFER_SIZE),
+            lastDiagLogNanos = now,
+            lastSlotsLogNanos = now,
+            lastTierRebalanceNanos = 0L,
+            cachedSnapshot = emptyList(),
+            cachedChannels = emptyList()
+        )
         try {
-            while (running.load() && ioJob?.isActive != false) {
-                replaceDegradedSlots()
-                if (slotsDirty || cachedSnapshot.isEmpty()) {
-                    synchronized(slotsLock) {
-                        cachedSnapshot = slots.toList()
-                        cachedChannels = cachedSnapshot.map { it.channel }
-                        slotsDirty = false
-                    }
-                    lastTierRebalanceNanos = 0L
-                }
-                val snapshotSlots = cachedSnapshot
-                val channels = cachedChannels
-                if (channels.isEmpty()) break
-
-                val nowNanos = monotonicNanos()
-                if (nowNanos - lastTierRebalanceNanos >= 500_000_000L) {
-                    lastTierRebalanceNanos = nowNanos
-                    recomputeSlotTiers(snapshotSlots)
-                }
-                expireTimedOutQueries(snapshotSlots, nowNanos)
-                dispatchOutbound(snapshotSlots, nowNanos)
-
-                if (WhiteLogger.isDebugEnabled && nowNanos - lastDiagLogNanos >= 2_000_000_000L) {
-                    lastDiagLogNanos = nowNanos
-                    val emitSlots = nowNanos - lastSlotsLogNanos >= 4_000_000_000L
-                    if (emitSlots) lastSlotsLogNanos = nowNanos
-                    logIoDiagnostics(snapshotSlots, emitSlots)
-                }
-
-                val selectTimeoutMs = if (streamSession.pendingSendBytes() > 0 || remoteMoreData || pipelinePollsRemaining > 0) 1L else 5L
-                val readableIndices = try {
-                    multiplexer.selectReadable(channels, selectTimeoutMs)
-                } catch (_: Throwable) {
-                    emptyList()
-                }
-
-                if (readableIndices.isNotEmpty()) {
-                    val rxNow = monotonicNanos()
-                    for (idx in readableIndices) {
-                        val slot = snapshotSlots.getOrNull(idx) ?: continue
-                        drainSlotResponses(slot, snapshotSlots, recvBuf, rawScratch, rxNow)
-                    }
-                }
-            }
+            executeIoLoop(multiplexer, state)
         } finally {
             runCatching { multiplexer.close() }
         }
+    }
+
+    private fun executeIoLoop(multiplexer: MultipathSocketMultiplexer, state: IoLoopState) {
+        while (running.load() && ioJob?.isActive != false) {
+            if (!stepIoIteration(multiplexer, state)) break
+        }
+    }
+
+    private fun stepIoIteration(multiplexer: MultipathSocketMultiplexer, state: IoLoopState): Boolean {
+        if (slotsDirty || state.cachedSnapshot.isEmpty()) {
+            synchronized(slotsLock) {
+                state.cachedSnapshot = slots.toList()
+                state.cachedChannels = state.cachedSnapshot.map { it.channel }
+                slotsDirty = false
+            }
+            state.lastTierRebalanceNanos = 0L
+        }
+        val snapshotSlots = state.cachedSnapshot
+        val channels = state.cachedChannels
+        if (channels.isEmpty()) return false
+
+        val nowNanos = monotonicNanos()
+        if (nowNanos - state.lastTierRebalanceNanos >= 500_000_000L) {
+            state.lastTierRebalanceNanos = nowNanos
+            recomputeSlotTiers(snapshotSlots)
+        }
+        expireTimedOutQueries(snapshotSlots, nowNanos)
+        dispatchOutbound(snapshotSlots, nowNanos)
+
+        if (WhiteLogger.isDebugEnabled && nowNanos - state.lastDiagLogNanos >= 2_000_000_000L) {
+            state.lastDiagLogNanos = nowNanos
+            val emitSlots = nowNanos - state.lastSlotsLogNanos >= 4_000_000_000L
+            if (emitSlots) state.lastSlotsLogNanos = nowNanos
+            logIoDiagnostics(snapshotSlots, emitSlots)
+        }
+
+        val selectTimeoutMs = if (streamSession.pendingSendBytes() > 0 || remoteMoreData || pipelinePollsRemaining > 0) 1L else 5L
+        val readableIndices = try {
+            multiplexer.selectReadable(channels, selectTimeoutMs)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+
+        if (readableIndices.isNotEmpty()) {
+            val rxNow = monotonicNanos()
+            for (idx in readableIndices) {
+                val slot = snapshotSlots.getOrNull(idx) ?: continue
+                drainSlotResponses(slot, snapshotSlots, state.recvBuf, state.rawScratch, rxNow)
+            }
+        }
+        return true
     }
 
     private fun logIoDiagnostics(snapshotSlots: List<ResolverSlot>, emitSlots: Boolean) {
@@ -695,8 +721,16 @@ class DnsTunnelTransport(
             slot.evicted = true
             pendingEvictions.add(slot)
         }
+        evictionSignals.trySend(Unit)
         WhiteLogger.w("DnsTunnelTransport") {
             "Queued slot ${slot.endpoint.label} for replacement ($reason)"
+        }
+    }
+
+    private suspend fun runReplacementLoop() {
+        while (running.load()) {
+            evictionSignals.receiveCatching().getOrNull() ?: break
+            replaceDegradedSlots()
         }
     }
 
@@ -706,41 +740,56 @@ class DnsTunnelTransport(
             pendingEvictions.toList().also { pendingEvictions.clear() }
         }
         for (oldSlot in toReplace) {
-            var replaced = false
-            while (!replaced) {
-                val nextCand = synchronized(slotsLock) {
-                    reserveQueue.removeFirstOrNull()
-                } ?: break
-                try {
-                    val ep = SocketEndpoint(nextCand.endpoint.host, nextCand.endpoint.port)
-                    val ch = socketFactory.createConnectedChannel(ep) { socket ->
-                        tunDevice?.protectSocket(socket)
-                    }.also { socket ->
-                        tunDevice?.protectSocket(socket)
-                    }
-                    val freshSlot = ResolverSlot(oldSlot.index, nextCand.endpoint, ch, nextCand.rttMs, monotonicNanos())
-                    synchronized(slotsLock) {
-                        val idx = slots.indexOf(oldSlot)
-                        if (idx >= 0) {
-                            slots[idx] = freshSlot
-                            slotsDirty = true
-                        } else {
-                            runCatching { ch.close() }
-                        }
-                    }
-                    runCatching { oldSlot.channel.close() }
-                    replaced = true
-                    WhiteLogger.i("DnsTunnelTransport") {
-                        "Replaced degraded slot ${oldSlot.endpoint.label} -> ${nextCand.endpoint.label} (rtt=${nextCand.rttMs}ms)"
-                    }
-                } catch (_: Throwable) {
-                    // Try next reserve candidate
+            replaceSingleDegradedSlot(oldSlot)
+        }
+    }
+
+    private suspend fun replaceSingleDegradedSlot(oldSlot: ResolverSlot) {
+        var replaced = false
+        while (!replaced && running.load()) {
+            val nextCand = synchronized(slotsLock) {
+                reserveQueue.removeFirstOrNull()
+            } ?: break
+            val freshSlot = tryOpenReplacementSlot(oldSlot.index, nextCand) ?: continue
+            var installed = false
+            synchronized(slotsLock) {
+                val idx = slots.indexOf(oldSlot)
+                if (idx >= 0 && running.load()) {
+                    slots[idx] = freshSlot
+                    slotsDirty = true
+                    installed = true
                 }
             }
-            if (!replaced) {
-                oldSlot.evicted = false
-                oldSlot.nextAllowedSendNanos = monotonicNanos() + SLOT_COOLDOWN_NS
+            if (!installed) {
+                runCatching { freshSlot.channel.close() }
+                return
             }
+            runCatching { oldSlot.channel.close() }
+            replaced = true
+            WhiteLogger.i("DnsTunnelTransport") {
+                "Replaced degraded slot ${oldSlot.endpoint.label} -> ${nextCand.endpoint.label} (rtt=${nextCand.rttMs}ms)"
+            }
+        }
+        if (!replaced) {
+            oldSlot.evicted = false
+            oldSlot.nextAllowedSendNanos = monotonicNanos() + SLOT_COOLDOWN_NS
+        }
+    }
+
+    private suspend fun tryOpenReplacementSlot(
+        slotIndex: Int,
+        candidate: DnsResolverCandidate
+    ): ResolverSlot? {
+        return try {
+            val ep = SocketEndpoint(candidate.endpoint.host, candidate.endpoint.port)
+            val ch = socketFactory.createConnectedChannel(ep) { socket ->
+                tunDevice?.protectSocket(socket)
+            }.also { socket ->
+                tunDevice?.protectSocket(socket)
+            }
+            ResolverSlot(slotIndex, candidate.endpoint, ch, candidate.rttMs, monotonicNanos())
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -765,6 +814,9 @@ class DnsTunnelTransport(
         if (!running.exchange(false)) return
         ioJob?.cancel()
         ioJob = null
+        replaceJob?.cancel()
+        replaceJob = null
+        runCatching { evictionSignals.close() }
         synchronized(slotsLock) {
             for (slot in slots) {
                 runCatching { slot.channel.close() }
