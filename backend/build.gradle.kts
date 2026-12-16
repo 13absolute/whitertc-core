@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "com.whitertc"
-version = "1.0.5"
+version = "1.0.6"
 
 application {
     mainClass = "com.whitertc.backend.BackendApplicationKt"

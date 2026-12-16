@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "com.github.13absolute.whitertc-core"
-version = "1.0.5"
+version = "1.0.6"
 
 
 kotlin {
