@@ -9,6 +9,7 @@ import com.whitertc.core.buffer.BufferView
 import com.whitertc.core.concurrency.synchronized
 import com.whitertc.core.logging.WhiteLogger
 import com.whitertc.core.protocol.MediaTrackProfile
+import com.whitertc.core.protocol.MimicCodecMode
 import com.whitertc.core.protocol.NetworkFlowHash
 import com.whitertc.core.protocol.WebRtcPacingController
 import com.whitertc.core.time.monotonicNanos
@@ -29,8 +30,15 @@ class TurnMuxEatScheduler(
         const val MIN_POLICER_RATE_BPS = 200_000.0 // 200 KB/s floor (14.4 Mbps aggregate floor across 9 channels)
         const val MAX_POLICER_BURST_BYTES = 10_500.0 // 10.5 KB hardware policer bucket capacity
         const val DIRECT_POLICER_RATE_BPS = 31_250_000.0 // 250.0 Mbps peak per direct subflow (2 Gbps aggregate on 8 channels)
-        const val MIN_DIRECT_RATE_BPS = 3_125_000.0 // 25.0 Mbps floor per direct subflow
-        const val DIRECT_BURST_BYTES = 262_144.0 // 256 KB burst per direct subflow
+        const val MIN_DIRECT_RATE_BPS = 250_000.0 // 2.0 Mbps floor per direct subflow
+        const val MIN_DIRECT_AGGREGATE_RATE_BPS = 1_500_000.0 // 12.0 Mbps aggregate floor so jitter cannot strangle link to 4 Mbps
+        const val DIRECT_AGGREGATE_PROBE_STEP_BPS = 375_000.0 // +3.0 Mbps additive probe per 100ms clean interval
+        const val DIRECT_BURST_BYTES = 32_768.0 // 32 KB max single UDP burst to prevent ISP/Wi-Fi queue overflows
+        const val DIRECT_QUEUE_DELAY_THRESH_US = 60_000L // 60 ms standing-queue threshold above Wi-Fi/LTE jitter
+        const val DIRECT_LOSS_BACKOFF = 0.88
+        const val DIRECT_QUEUE_BACKOFF = 0.94
+        const val DIRECT_PATH_SWITCH_OWD_DELTA_US = 80_000.0 // 80 ms OWD skew triggers migration to healthier port
+        const val DIRECT_PATH_SWITCH_LOSS_EWMA = 0.10 // 10% sustained EWMA loss triggers flow migration off degraded port
         const val DEFAULT_SAFETY_GAMMA = 0.90
         const val SAFETY_GAMMA_FLOOR = 0.80
         const val SAFETY_GAMMA_CEILING = 0.92
@@ -77,6 +85,8 @@ class TurnMuxEatScheduler(
         var nextPathSeq: Long = 1L,
         var lossRateEwma: Double = 0.0,
         var nextEdtNs: Long = 0L,
+        var lastDeliveredBps: Double = 0.0,
+        var lastFeedbackNs: Long = 0L,
         // DIAG accumulators (Phase 0). Written under pathLock, read via snapshotDiag().
         var caseAEvents: Int = 0,   // policer tail-drop backoff events
         var caseBEvents: Int = 0,   // standing-queue (bufferbloat) events
@@ -136,8 +146,24 @@ class TurnMuxEatScheduler(
     var currentProfile: TransportProfileConfig = TransportProfileResolver.ConstrainedRelayProfile
         private set
 
+    @Volatile
+    var mimicCodecMode: MimicCodecMode = MimicCodecMode.MIXED
+
+    private var directAggregateRateBps: Double = DIRECT_POLICER_RATE_BPS * initialChannelCount.coerceIn(1, 32)
+    private var lastDirectCongestionAdjustNs: Long = 0L
+    private var lastDirectProbeUpNs: Long = 0L
+
     val isDirectWebRtc: Boolean
         get() = currentProfile.tier == TransportTier.TIER_DIRECT
+
+    private fun isAudioPath(pathId: Int): Boolean =
+        !mimicCodecMode.resolveForPort(pathId).isVideoVp8
+
+    private fun isAudioCadenceLimited(path: RelayPathState, nowNs: Long): Boolean =
+        isDirectWebRtc &&
+            mimicCodecMode == MimicCodecMode.MIXED &&
+            isAudioPath(path.pathId) &&
+            (nowNs - path.lastAudioDispatchNs) < AUDIO_CADENCE_MIN_NS
 
     val directPacer = WebRtcPacingController(
         pacingRateBps = (DIRECT_POLICER_RATE_BPS * 8.0 * initialChannelCount.coerceIn(1, 32)).toLong(),
@@ -161,9 +187,11 @@ class TurnMuxEatScheduler(
                 p.safetyGamma = profile.safetyGamma
             }
             rebalanceClustersLocked(monotonicNanos())
+            lastDirectCongestionAdjustNs = 0L
+            lastDirectProbeUpNs = 0L
             if (isDirectWebRtc) {
-                val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
-                directPacer.setPacingRateBps(totalRate)
+                directAggregateRateBps = paths.filter { it.active }.sumOf { it.policerRateBps }.coerceAtLeast(MIN_DIRECT_AGGREGATE_RATE_BPS)
+                directPacer.setPacingRateBps((directAggregateRateBps * 8.0).toLong())
             }
         }
     }
@@ -259,8 +287,14 @@ class TurnMuxEatScheduler(
                 rebalanceClustersLocked(monotonicNanos())
                 changed = true
                 if (isDirectWebRtc) {
-                    val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
-                    directPacer.setPacingRateBps(totalRate)
+                    val activeCount = paths.count { it.active }.coerceAtLeast(1)
+                    val maxAggregate = currentProfile.rateCeilingBps * activeCount
+                    directAggregateRateBps = if (lastDirectCongestionAdjustNs == 0L) {
+                        maxAggregate
+                    } else {
+                        directAggregateRateBps.coerceIn(MIN_DIRECT_AGGREGATE_RATE_BPS, maxAggregate)
+                    }
+                    directPacer.setPacingRateBps((directAggregateRateBps * 8.0).toLong())
                 }
             }
         }
@@ -279,8 +313,10 @@ class TurnMuxEatScheduler(
             if (pathId in paths.indices) {
                 paths[pathId].active = active
                 if (isDirectWebRtc) {
-                    val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
-                    directPacer.setPacingRateBps(totalRate)
+                    val activeCount = paths.count { it.active }.coerceAtLeast(1)
+                    val maxAggregate = currentProfile.rateCeilingBps * activeCount
+                    directAggregateRateBps = directAggregateRateBps.coerceIn(MIN_DIRECT_AGGREGATE_RATE_BPS, maxAggregate)
+                    directPacer.setPacingRateBps((directAggregateRateBps * 8.0).toLong())
                 }
             }
         }
@@ -314,6 +350,12 @@ class TurnMuxEatScheduler(
         totalPkts: Int,
         nowNs: Long = monotonicNanos()
     ) {
+        if (totalPkts <= 0 && !isDirectWebRtc) {
+            // Relay tests may pass 0-packet synthetic samples; handled below
+        } else if (totalPkts <= 0 && isDirectWebRtc) {
+            // Ignore empty/stale windows where no new packets arrived (prevents frozen lastOwdUs false backoffs)
+            return
+        }
         synchronized(pathLock) {
             if (pathId !in paths.indices) return
             val path = paths[pathId]
@@ -331,45 +373,136 @@ class TurnMuxEatScheduler(
             path.owdVarUs = 0.875 * path.owdVarUs + 0.125 * abs(sampleOwdUs - path.smoothedOwdUs)
             path.smoothedOwdUs = 0.875 * path.smoothedOwdUs + 0.125 * sampleOwdUs.toDouble()
 
-            val sampleLossRate = lostPkts.toDouble() / max(1, totalPkts)
-            path.lossRateEwma = 0.75 * path.lossRateEwma + 0.25 * sampleLossRate
+            if (!isDirectWebRtc || totalPkts >= 8) {
+                val sampleLossRate = lostPkts.toDouble() / max(1, totalPkts)
+                path.lossRateEwma = 0.75 * path.lossRateEwma + 0.25 * sampleLossRate
+            }
+            path.lastDeliveredBps = deliveredBps
+            path.lastFeedbackNs = nowNs
 
             val rateFloor = currentProfile.rateFloorBps
             val rateCeiling = currentProfile.rateCeilingBps
 
-            // CASE A: Unqueued Packet Loss -> Policer Tail-Drop Detected (TURN policer only)!
-            if (!isDirectWebRtc && sampleOwdUs > 0L && lostPkts > 0 && owdGradientUs < 3000L) {
-                path.caseAEvents++
-                path.tokensBytes = min(path.tokensBytes, 0.0) // Clamp to deficit, do not purge negative pacing
-                if (deliveredBps > 50_000.0) {
-                    val backedOffRate = min(path.policerRateBps, deliveredBps) * POLICER_LOSS_BACKOFF
-                    path.policerRateBps = max(rateFloor, backedOffRate)
-                } else {
-                    path.policerRateBps = max(rateFloor, path.policerRateBps * POLICER_LOSS_BACKOFF)
-                }
-                path.safetyGamma = max(SAFETY_GAMMA_FLOOR, path.safetyGamma - 0.01)
-            }
-            // CASE B: Standing Queue Delay Detected (Carrier / Shaper Bufferbloat)
-            else if (!isDirectWebRtc && owdGradientUs > QUEUE_DELAY_THRESH_US) {
-                path.caseBEvents++
-                path.safetyGamma = max(SAFETY_GAMMA_FLOOR, 0.85)
-            }
-            // CASE C: Clean Delivery -> Probe toward ceiling and recover policerRateBps additively
-            else {
-                path.caseCEvents++
-                val rateStep = currentProfile.rateStepBps
-                if (deliveredBps > path.policerRateBps) {
-                    path.policerRateBps = min(rateCeiling, 0.5 * path.policerRateBps + 0.5 * deliveredBps)
-                } else if (path.policerRateBps < rateCeiling) {
-                    path.policerRateBps = min(rateCeiling, path.policerRateBps + rateStep)
-                }
-                path.safetyGamma = min(SAFETY_GAMMA_CEILING, path.safetyGamma + SAFETY_GAMMA_STEP_UP)
-            }
             if (isDirectWebRtc) {
-                val totalRate = paths.filter { it.active }.sumOf { it.policerRateBps * 8.0 }.toLong()
-                directPacer.setPacingRateBps(totalRate)
+                updateDirectFeedbackLocked(path, sampleOwdUs, owdGradientUs, deliveredBps, lostPkts, totalPkts, rateFloor, rateCeiling, nowNs)
+            } else {
+                // CASE A: Unqueued Packet Loss -> Policer Tail-Drop Detected (TURN policer only)!
+                if (sampleOwdUs > 0L && lostPkts > 0 && owdGradientUs < 3000L) {
+                    path.caseAEvents++
+                    path.tokensBytes = min(path.tokensBytes, 0.0) // Clamp to deficit, do not purge negative pacing
+                    if (deliveredBps > 50_000.0) {
+                        val backedOffRate = min(path.policerRateBps, deliveredBps) * POLICER_LOSS_BACKOFF
+                        path.policerRateBps = max(rateFloor, backedOffRate)
+                    } else {
+                        path.policerRateBps = max(rateFloor, path.policerRateBps * POLICER_LOSS_BACKOFF)
+                    }
+                    path.safetyGamma = max(SAFETY_GAMMA_FLOOR, path.safetyGamma - 0.01)
+                }
+                // CASE B: Standing Queue Delay Detected (Carrier / Shaper Bufferbloat)
+                else if (owdGradientUs > QUEUE_DELAY_THRESH_US) {
+                    path.caseBEvents++
+                    path.safetyGamma = max(SAFETY_GAMMA_FLOOR, 0.85)
+                }
+                // CASE C: Clean Delivery -> Probe toward ceiling and recover policerRateBps additively
+                else {
+                    path.caseCEvents++
+                    val rateStep = currentProfile.rateStepBps
+                    if (deliveredBps > path.policerRateBps) {
+                        path.policerRateBps = min(rateCeiling, 0.5 * path.policerRateBps + 0.5 * deliveredBps)
+                    } else if (path.policerRateBps < rateCeiling) {
+                        path.policerRateBps = min(rateCeiling, path.policerRateBps + rateStep)
+                    }
+                    path.safetyGamma = min(SAFETY_GAMMA_CEILING, path.safetyGamma + SAFETY_GAMMA_STEP_UP)
+                }
             }
         }
+    }
+
+    /**
+     * Congestion and bufferbloat feedback loop for Direct WebRTC (`TIER_DIRECT`).
+     * Prevents 2 Gbps burst overshoot from overflowing ISP/Wi-Fi buffers and crashing TCP cwnd.
+     */
+    private fun updateDirectFeedbackLocked(
+        path: RelayPathState,
+        sampleOwdUs: Long,
+        owdGradientUs: Long,
+        deliveredBps: Double,
+        lostPkts: Int,
+        totalPkts: Int,
+        rateFloor: Double,
+        rateCeiling: Double,
+        nowNs: Long
+    ) {
+        val activeCount = paths.count { it.active }.coerceAtLeast(1)
+        val aggregateFloor = max(rateFloor, MIN_DIRECT_AGGREGATE_RATE_BPS)
+        val aggregateCeiling = rateCeiling * activeCount
+
+        var totalDelivered = 0.0
+        for (p in paths) {
+            if (p.active && p.lastFeedbackNs > 0L && (nowNs - p.lastFeedbackNs) <= 500_000_000L) {
+                totalDelivered += p.lastDeliveredBps
+            }
+        }
+
+        if (lostPkts > 0 && totalPkts >= 8) {
+            path.caseAEvents++
+            path.tokensBytes = min(path.tokensBytes, currentProfile.bucketCapacityBytes * 0.25)
+            path.policerRateBps = if (deliveredBps > 50_000.0) {
+                max(rateFloor, min(path.policerRateBps * DIRECT_LOSS_BACKOFF, deliveredBps * 0.95))
+            } else {
+                max(rateFloor, path.policerRateBps * DIRECT_LOSS_BACKOFF)
+            }
+            path.safetyGamma = max(SAFETY_GAMMA_FLOOR, path.safetyGamma - 0.02)
+
+            if (nowNs - lastDirectCongestionAdjustNs >= 40_000_000L) {
+                lastDirectCongestionAdjustNs = nowNs
+                lastDirectProbeUpNs = nowNs
+                val targetRate = if (totalDelivered > 100_000.0) {
+                    min(directAggregateRateBps * DIRECT_LOSS_BACKOFF, totalDelivered * 0.90)
+                } else {
+                    directAggregateRateBps * DIRECT_LOSS_BACKOFF
+                }
+                directAggregateRateBps = max(aggregateFloor, targetRate)
+            }
+        } else if (sampleOwdUs > 0L && totalPkts >= 4 && owdGradientUs > DIRECT_QUEUE_DELAY_THRESH_US) {
+            path.caseBEvents++
+            path.policerRateBps = if (deliveredBps > 50_000.0) {
+                max(rateFloor, min(path.policerRateBps * DIRECT_QUEUE_BACKOFF, deliveredBps * 1.02))
+            } else {
+                max(rateFloor, path.policerRateBps * DIRECT_QUEUE_BACKOFF)
+            }
+            path.safetyGamma = max(SAFETY_GAMMA_FLOOR, path.safetyGamma - 0.01)
+
+            if (nowNs - lastDirectCongestionAdjustNs >= 40_000_000L) {
+                lastDirectCongestionAdjustNs = nowNs
+                lastDirectProbeUpNs = nowNs
+                val targetRate = if (totalDelivered > 100_000.0) {
+                    min(directAggregateRateBps * DIRECT_QUEUE_BACKOFF, totalDelivered * 1.02)
+                } else {
+                    directAggregateRateBps * DIRECT_QUEUE_BACKOFF
+                }
+                directAggregateRateBps = max(aggregateFloor, targetRate)
+            }
+        } else {
+            path.caseCEvents++
+            val rateStep = currentProfile.rateStepBps
+            if (deliveredBps > path.policerRateBps) {
+                path.policerRateBps = min(rateCeiling, 0.5 * path.policerRateBps + 0.5 * deliveredBps * 1.10)
+            } else if (path.policerRateBps < rateCeiling) {
+                path.policerRateBps = min(rateCeiling, path.policerRateBps + max(rateStep, path.policerRateBps * 0.04))
+            }
+            path.safetyGamma = min(SAFETY_GAMMA_CEILING, path.safetyGamma + SAFETY_GAMMA_STEP_UP)
+
+            if (nowNs - lastDirectProbeUpNs >= 100_000_000L && nowNs - lastDirectCongestionAdjustNs >= 100_000_000L) {
+                lastDirectProbeUpNs = nowNs
+                val probed = max(
+                    directAggregateRateBps + DIRECT_AGGREGATE_PROBE_STEP_BPS,
+                    directAggregateRateBps * 1.08
+                )
+                directAggregateRateBps = min(aggregateCeiling, probed)
+            }
+        }
+        directPacer.setPacingRateBps((directAggregateRateBps * 8.0).toLong())
     }
 
     /**
@@ -509,16 +642,16 @@ class TurnMuxEatScheduler(
 
             val start = eatCursor.coerceIn(0, count - 1)
 
-            val applyTrackSteering = currentProfile.applyTrackSteering && count >= 4
+            val applyTrackSteering = isDirectWebRtc || (currentProfile.applyTrackSteering && count >= 4)
             if (applyTrackSteering) {
                 // Tier 1: Round-robin across preferred pool channels with positive token budget covering packet
                 for (offset in 0 until count) {
                     val idx = (start + offset) % count
                     val p = paths[idx]
                     if (!p.active) continue
-                    val isAudio = !MediaTrackProfile.forPortIndex(p.pathId).isVideoVp8
+                    val isAudio = isAudioPath(p.pathId)
                     if (preferAudio != isAudio) continue
-                    if (isAudio && (nowNs - p.lastAudioDispatchNs) < AUDIO_CADENCE_MIN_NS) {
+                    if (isAudioCadenceLimited(p, nowNs)) {
                         continue
                     }
                     refillTokens(p, nowNs)
@@ -533,9 +666,9 @@ class TurnMuxEatScheduler(
                     val idx = (start + offset) % count
                     val p = paths[idx]
                     if (!p.active) continue
-                    val isAudio = !MediaTrackProfile.forPortIndex(p.pathId).isVideoVp8
+                    val isAudio = isAudioPath(p.pathId)
                     if (preferAudio == isAudio) continue
-                    if (isAudio && (nowNs - p.lastAudioDispatchNs) < AUDIO_CADENCE_MIN_NS) {
+                    if (isAudioCadenceLimited(p, nowNs)) {
                         continue
                     }
                     refillTokens(p, nowNs)
@@ -652,7 +785,7 @@ class TurnMuxEatScheduler(
                 val idx = (start + offset) % count
                 val p = paths[idx]
                 if (!p.active) continue
-                if (applyTrackSteering && !preferAudio && !MediaTrackProfile.forPortIndex(p.pathId).isVideoVp8) continue
+                if (applyTrackSteering && !preferAudio && isAudioPath(p.pathId)) continue
                 if (p.tokensBytes > bestTokens) {
                     bestTokens = p.tokensBytes
                     bestPath = p
@@ -829,14 +962,37 @@ class TurnMuxEatScheduler(
             val flowletQuantum = currentProfile.flowletQuantumBytes
             val pinnedTokensCover = currentAssignedPath != null &&
                 currentAssignedPath.tokensBytes >= pktLenBytes + TOKEN_CUSHION_BYTES
-            val isPinnedAudioRateLimited = isDirectWebRtc && currentAssignedPath != null &&
-                !MediaTrackProfile.forPortIndex(currentAssignedPath.pathId).isVideoVp8 &&
-                (nowNs - currentAssignedPath.lastAudioDispatchNs) < AUDIO_CADENCE_MIN_NS
-            val isSuboptimalTrack = isDirectWebRtc && preferAudio && currentAssignedPath != null &&
-                MediaTrackProfile.forPortIndex(currentAssignedPath.pathId).isVideoVp8
-            val canStayPinned = pathSendable && isSameCluster && (isSticky || hasBurstLeft) && pinnedTokensCover && !isPinnedAudioRateLimited && !isSuboptimalTrack
+            val isPinnedAudioRateLimited = currentAssignedPath != null &&
+                isAudioCadenceLimited(currentAssignedPath, nowNs)
+            val currentIsAudio = currentAssignedPath != null && isAudioPath(currentAssignedPath.pathId)
+            val isSuboptimalTrack = if (isDirectWebRtc && mimicCodecMode == MimicCodecMode.MIXED && currentAssignedPath != null) {
+                if (preferAudio && !currentIsAudio) {
+                    paths.any { p ->
+                        p.active && isAudioPath(p.pathId) && !isAudioCadenceLimited(p, nowNs) && run {
+                            refillTokens(p, nowNs)
+                            p.tokensBytes >= pktLenBytes + TOKEN_CUSHION_BYTES
+                        }
+                    }
+                } else {
+                    !preferAudio && currentIsAudio && paths.any { it.active && !isAudioPath(it.pathId) }
+                }
+            } else {
+                false
+            }
+            val directPathHealthy = if (isDirectWebRtc && currentAssignedPath != null) {
+                // Only migrate a pinned Direct flow when the port actually drops packets (>10% EWMA loss);
+                // idle sibling ports report stale lower OWD on a shared bottleneck, which otherwise causes #sw ping-pong.
+                currentAssignedPath.lossRateEwma <= DIRECT_PATH_SWITCH_LOSS_EWMA
+            } else {
+                true
+            }
+            val canStayPinned = if (isDirectWebRtc) {
+                pathSendable && isSameCluster && !isPinnedAudioRateLimited && !isSuboptimalTrack && directPathHealthy
+            } else {
+                pathSendable && isSameCluster && (isSticky || hasBurstLeft) && pinnedTokensCover && !isPinnedAudioRateLimited && !isSuboptimalTrack
+            }
 
-            val targetPath = if (canStayPinned) {
+            val targetPath = if (canStayPinned && currentAssignedPath != null) {
                 flow.burstLeft -= pktLenBytes
                 flowletPinnedSends++
                 currentAssignedPath
@@ -919,7 +1075,7 @@ class TurnMuxEatScheduler(
         nowNs: Long
     ): Pair<Long, Long> {
         refillTokens(path, nowNs)
-        if (isDirectWebRtc && !MediaTrackProfile.forPortIndex(path.pathId).isVideoVp8) {
+        if (isDirectWebRtc && isAudioPath(path.pathId)) {
             path.lastAudioDispatchNs = nowNs
         }
         val minDeficit = currentProfile.deficitFloorBytes

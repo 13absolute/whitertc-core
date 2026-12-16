@@ -93,7 +93,7 @@ object TransportProfileResolver {
         channelRateBps = 31_250_000.0, // 250 Mbps per channel
         bucketCapacityBytes = 262_144.0, // 256 KB burst
         deficitFloorBytes = -262_144.0, // -256 KB deficit floor
-        rateFloorBps = 3_125_000.0, // 25 Mbps floor
+        rateFloorBps = 250_000.0, // 2 Mbps per-channel floor so pacer can track real residential links
         rateCeilingBps = 31_250_000.0, // 250 Mbps ceiling
         rateStepBps = 100_000.0, // 100 KB/s step
         safetyGamma = 0.90,

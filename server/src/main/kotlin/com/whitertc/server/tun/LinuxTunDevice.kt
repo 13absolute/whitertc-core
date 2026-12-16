@@ -29,6 +29,10 @@ class LinuxTunDevice private constructor(
         private const val IFF_TUN: Short = 0x0001
         private const val IFF_NO_PI: Short = 0x1000
         private const val EAGAIN = 11
+        private const val POLLIN: Short = 0x0001
+        private const val POLLERR: Int = 0x0008
+        private const val POLLHUP: Int = 0x0010
+        private const val POLLNVAL: Int = 0x0020
 
         private val linker: Linker = Linker.nativeLinker()
         private val stdLib = linker.defaultLookup()
@@ -56,6 +60,11 @@ class LinuxTunDevice private constructor(
         private val closeHandle: MethodHandle = linker.downcallHandle(
             stdLib.find("close").orElseThrow { IllegalStateException("Symbol 'close' not found in libc") },
             FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT)
+        )
+
+        private val pollHandle: MethodHandle = linker.downcallHandle(
+            stdLib.find("poll").orElseThrow { IllegalStateException("Symbol 'poll' not found in libc") },
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT)
         )
 
         private val errnoLocationHandle: MethodHandle = linker.downcallHandle(
@@ -138,6 +147,20 @@ class LinuxTunDevice private constructor(
     }
 
     private val writeDirectBuffer = ThreadLocal.withInitial { ByteBuffer.allocateDirect(4096) }
+    private val pollFdSegment = ThreadLocal.withInitial { Arena.ofAuto().allocate(8L) }
+
+    override fun awaitReadable(timeoutMs: Int): Boolean {
+        val pollfd = pollFdSegment.get()!!
+        pollfd.set(ValueLayout.JAVA_INT, 0L, fd)
+        pollfd.set(ValueLayout.JAVA_SHORT, 4L, POLLIN)
+        pollfd.set(ValueLayout.JAVA_SHORT, 6L, 0.toShort())
+        val rc = pollHandle.invoke(pollfd, 1L, timeoutMs) as Int
+        if (rc > 0) {
+            val revents = pollfd.get(ValueLayout.JAVA_SHORT, 6L).toInt()
+            return (revents and (POLLIN.toInt() or POLLERR or POLLHUP or POLLNVAL)) != 0
+        }
+        return false
+    }
 
     /**
      * Non-blocking write of an L3 IP packet from [sourceBuffer] into tun.

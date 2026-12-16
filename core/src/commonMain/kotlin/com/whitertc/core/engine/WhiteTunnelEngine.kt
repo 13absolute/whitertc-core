@@ -153,11 +153,15 @@ class WhiteTunnelEngine(
     private val mediaFramer = WebRtcMediaFramer()
     private val mimicFramer = WebRtcMimicFramer()
     private val perPortMimicFramers = Array(64) { portIdx ->
-        if (portIdx == 0) mimicFramer else WebRtcMimicFramer(portIndex = portIdx, profile = MediaTrackProfile.forPortIndex(portIdx))
+        val profile = config.mimicCodecMode.resolveForPort(portIdx)
+        if (portIdx == 0 && profile == MediaTrackProfile.OPUS_AUDIO) mimicFramer
+        else WebRtcMimicFramer(portIndex = portIdx, profile = profile)
     }
     fun mimicFramerForPort(portIndex: Int): WebRtcMimicFramer =
         perPortMimicFramers[portIndex.coerceIn(0, 63)]
-    private val eatScheduler = TurnMuxEatScheduler(initialChannelCount = maxOf(1, config.parallelChannels))
+    private val eatScheduler = TurnMuxEatScheduler(initialChannelCount = maxOf(1, config.parallelChannels)).apply {
+        mimicCodecMode = config.mimicCodecMode
+    }
     private val subpathTracker = TurnMuxSubpathTracker(maxPaths = 64)
     private val fecController = TarotFecController(
         initialMode = TarotFecMode.DISABLED,
@@ -185,7 +189,7 @@ class WhiteTunnelEngine(
         val curChannels = activeChannels
         return (0 until targetCount).map { i ->
             val isChannelActive = i < curChannels.size && curChannels[i].isOpen && curChannels[i].isConnected
-            val mediaType = MediaTrackProfile.forPortIndex(i).mediaType
+            val mediaType = config.mimicCodecMode.resolveForPort(i).mediaType
             val port = ports[i % ports.size]
             val rtt = channelRttMs[i].load().takeIf { it > 0 } ?: lastPingMs.load()
             val existing = _stats.value.channels.getOrNull(i)
@@ -576,7 +580,7 @@ class WhiteTunnelEngine(
                     WhiteLogger.i("WhiteTunnelEngine") { "Channel #$i: connected & authenticated via SRTP (direct=$useDirect, port=$port)" }
                     val keys = dtls.exportedKeys
                     val framer = mimicFramerForPort(i)
-                    val profile = MediaTrackProfile.forPortIndex(i)
+                    val profile = config.mimicCodecMode.resolveForPort(i)
                     val isAudio = !profile.isVideoVp8
                     val ssrc = if (isAudio) framer.audioSsrc else framer.videoSsrc
                     val clockRate = profile.clockRateHz
@@ -1752,7 +1756,7 @@ class WhiteTunnelEngine(
             val parities: List<BufferView>
             val (sentOffset, sentLen) = if (isWebRtcMimic) {
                 val framer = mimicFramerForPort(decision.pathId)
-                val profile = MediaTrackProfile.forPortIndex(decision.pathId)
+                val profile = config.mimicCodecMode.resolveForPort(decision.pathId)
                 val isAudio = !profile.isVideoVp8
                 val headerLen = if (isAudio) WebRtcMimicFramer.OPUS_HEADER_LEN else WebRtcMimicFramer.VP8_HEADER_LEN
                 val outerHeaderOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE - headerLen
@@ -2104,6 +2108,44 @@ class WhiteTunnelEngine(
         }
     }
 
+    /**
+     * Encrypts and frames a control/chaff packet for [pathId] using the configured codec mimic mode.
+     */
+    private fun frameControlMimicOrLegacy(
+        buffer: BufferView,
+        pathId: Int,
+        totalPlainLen: Int
+    ): Pair<Int, Int> {
+        if (!isWebRtcMimic) {
+            val cipherLen = noiseSession.encryptInPlace(
+                buffer = buffer,
+                payloadOffset = BUFFER_HEADROOM,
+                payloadLen = totalPlainLen
+            )
+            val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
+            val framed = mediaFramer.framePacket(buffer, cipherOffset, cipherLen)
+            return 0 to framed.capacity()
+        }
+        val framer = mimicFramerForPort(pathId)
+        val profile = config.mimicCodecMode.resolveForPort(pathId)
+        val isAudio = !profile.isVideoVp8
+        val headerLen = if (isAudio) WebRtcMimicFramer.OPUS_HEADER_LEN else WebRtcMimicFramer.VP8_HEADER_LEN
+        val outerOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE - headerLen
+        if (isAudio) {
+            framer.writeOpusSrtpHeader(buffer, outerOffset)
+        } else {
+            framer.writeVp8SrtpHeader(buffer, outerOffset)
+        }
+        val cipherLen = noiseSession.encryptInPlace(
+            buffer = buffer,
+            payloadOffset = BUFFER_HEADROOM,
+            payloadLen = totalPlainLen,
+            aadOffset = outerOffset,
+            aadLen = headerLen
+        )
+        return outerOffset to (headerLen + cipherLen)
+    }
+
     private suspend fun runTelemetryReporter() {
         while (isRunning.load() && scope.isActive) {
             delay(30)
@@ -2136,28 +2178,7 @@ class WhiteTunnelEngine(
             val totalPlainLen = TurnMuxFrame.HEADER_SIZE + telemPayload.capacity()
             val primaryChannel = channels.firstOrNull() ?: continue
 
-            val (outOffset, outLen) = if (isWebRtcMimic) {
-                val headerLen = WebRtcMimicFramer.OPUS_HEADER_LEN
-                val outerOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE - headerLen
-                mimicFramer.writeOpusSrtpHeader(sendBuf, outerOffset)
-                val cipherLen = noiseSession.encryptInPlace(
-                    buffer = sendBuf,
-                    payloadOffset = BUFFER_HEADROOM,
-                    payloadLen = totalPlainLen,
-                    aadOffset = outerOffset,
-                    aadLen = headerLen
-                )
-                outerOffset to (headerLen + cipherLen)
-            } else {
-                val cipherLen = noiseSession.encryptInPlace(
-                    buffer = sendBuf,
-                    payloadOffset = BUFFER_HEADROOM,
-                    payloadLen = totalPlainLen
-                )
-                val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
-                val framed = mediaFramer.framePacket(sendBuf, cipherOffset, cipherLen)
-                0 to framed.capacity()
-            }
+            val (outOffset, outLen) = frameControlMimicOrLegacy(sendBuf, pathId = 0, totalPlainLen = totalPlainLen)
 
             try {
                 primaryChannel.send(sendBuf, offset = outOffset, length = outLen)
@@ -2199,35 +2220,7 @@ class WhiteTunnelEngine(
 
                     val totalPlainLen = TurnMuxFrame.HEADER_SIZE
 
-                    val (outOffset, outLen) = if (isWebRtcMimic) {
-                        val framer = mimicFramerForPort(idx)
-                        val profile = MediaTrackProfile.forPortIndex(idx)
-                        val isAudio = !profile.isVideoVp8
-                        val headerLen = if (isAudio) WebRtcMimicFramer.OPUS_HEADER_LEN else WebRtcMimicFramer.VP8_HEADER_LEN
-                        val outerOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE - headerLen
-                        if (isAudio) {
-                            framer.writeOpusSrtpHeader(sendBuf, outerOffset)
-                        } else {
-                            framer.writeVp8SrtpHeader(sendBuf, outerOffset)
-                        }
-                        val cipherLen = noiseSession.encryptInPlace(
-                            buffer = sendBuf,
-                            payloadOffset = BUFFER_HEADROOM,
-                            payloadLen = totalPlainLen,
-                            aadOffset = outerOffset,
-                            aadLen = headerLen
-                        )
-                        outerOffset to (headerLen + cipherLen)
-                    } else {
-                        val cipherLen = noiseSession.encryptInPlace(
-                            buffer = sendBuf,
-                            payloadOffset = BUFFER_HEADROOM,
-                            payloadLen = totalPlainLen
-                        )
-                        val cipherOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE
-                        val framed = mediaFramer.framePacket(sendBuf, cipherOffset, cipherLen)
-                        0 to framed.capacity()
-                    }
+                    val (outOffset, outLen) = frameControlMimicOrLegacy(sendBuf, pathId = idx, totalPlainLen = totalPlainLen)
 
                     try {
                         ch.send(sendBuf, offset = outOffset, length = outLen)

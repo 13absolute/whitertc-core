@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.whitertc"
-version = "1.0.5"
+version = "1.0.6"
 
 application {
     mainClass = "com.whitertc.ApplicationKt"
@@ -46,6 +46,7 @@ dependencies {
     implementation(libs.logback)
     implementation(libs.ktor.serverCore)
     implementation(libs.ktor.serverNetty)
+    implementation("io.netty:netty-transport-native-epoll:4.2.17.Final:linux-x86_64")
     implementation(libs.kotlinx.serialization.json)
 
     // Koin

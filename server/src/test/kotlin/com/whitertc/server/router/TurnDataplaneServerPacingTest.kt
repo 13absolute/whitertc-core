@@ -205,6 +205,7 @@ class TurnDataplaneServerPacingTest {
 
         try {
             val session = router.sessionManager.getSession(TurnDataplaneRouter.DEFAULT_CLIENT_IP)!!
+            session.scheduler.directPacer.setPacingRateBps(25_000_000L)
             // Inject a burst of 70 packets of 1000B each (= 70 KB).
             // With WebRtcPacingController at 25 Mbps (3.125 MB/s), 70 KB takes ~22ms total
             // and exceeds the initial 5ms burst allowance (~15.6 KB) by ~54.4 KB (~17.4ms drain).

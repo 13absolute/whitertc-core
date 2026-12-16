@@ -1,6 +1,7 @@
 package com.whitertc.core.protocol
 
 import com.whitertc.core.engine.ChannelMediaType
+import kotlinx.serialization.Serializable
 
 /**
  * Emulated Media Track Profile for WebRTC UDP ports.
@@ -40,5 +41,26 @@ enum class MediaTrackProfile(
             4, 9 -> VP8_SIMULCAST_HIGH
             else -> VP8_SCREEN_60FPS
         }
+    }
+}
+
+/**
+ * Selects whether WebRTC UDP channels mix Opus+VP8 or force a single codec across all ports.
+ */
+@Serializable
+enum class MimicCodecMode(val cliId: String) {
+    MIXED("mixed"),
+    OPUS_ONLY("opus"),
+    VP8_ONLY("vp8");
+
+    fun resolveForPort(portIndex: Int): MediaTrackProfile = when (this) {
+        MIXED -> MediaTrackProfile.forPortIndex(portIndex)
+        OPUS_ONLY -> MediaTrackProfile.OPUS_AUDIO
+        VP8_ONLY -> if (portIndex < 2) MediaTrackProfile.VP8_SIMULCAST_MID else MediaTrackProfile.forPortIndex(portIndex)
+    }
+
+    companion object {
+        fun fromCliId(id: String?): MimicCodecMode =
+            entries.firstOrNull { it.cliId.equals(id?.trim(), ignoreCase = true) } ?: MIXED
     }
 }

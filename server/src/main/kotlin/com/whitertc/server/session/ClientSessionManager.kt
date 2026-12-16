@@ -13,6 +13,7 @@ import com.whitertc.core.dns.DnsProbeCodec
 import com.whitertc.core.dns.DnsStreamSession
 import com.whitertc.core.protocol.CovertDtlsEngine
 import com.whitertc.core.protocol.MediaTrackProfile
+import com.whitertc.core.protocol.MimicCodecMode
 import com.whitertc.core.protocol.PortHandshakeState
 import com.whitertc.core.protocol.RtcpFeedbackEngine
 import com.whitertc.core.protocol.StunCodec
@@ -33,7 +34,8 @@ data class ClientEndpoint(
     var ctx: ChannelHandlerContext,
     var hasChannelData: Boolean = false,
     var isWebRtcMimic: Boolean = false,
-    val lastSeenNanos: AtomicLong = AtomicLong(System.nanoTime()),
+    val createdAtNanos: Long = System.nanoTime(),
+    val lastSeenNanos: AtomicLong = AtomicLong(createdAtNanos),
     var portIndex: Int = 0,
     val dtlsEngine: CovertDtlsEngine = CovertDtlsEngine(isClient = false, portIndex = portIndex),
     @Volatile var rtcpEngine: RtcpFeedbackEngine? = null
@@ -52,7 +54,9 @@ class ClientSession(
     ),
     val scheduler: TurnMuxEatScheduler = TurnMuxEatScheduler(initialChannelCount = configuredPorts.size.coerceIn(1, 32)),
     val subpathTracker: TurnMuxSubpathTracker = TurnMuxSubpathTracker(maxPaths = 64),
-    val sequencer: PerFlowSequencer = PerFlowSequencer()
+    val sequencer: PerFlowSequencer = PerFlowSequencer(),
+    private val onEndpointAdded: ((InetSocketAddress, ClientSession) -> Unit)? = null,
+    private val onEndpointRemoved: ((InetSocketAddress, ClientSession) -> Unit)? = null
 ) {
     private val perPortMimicFramers = Array(64) { portIdx ->
         if (portIdx == 0) mimicFramer else WebRtcMimicFramer(portIndex = portIdx, profile = MediaTrackProfile.forPortIndex(portIdx))
@@ -60,8 +64,40 @@ class ClientSession(
 
     fun mimicFramerForPort(portIndex: Int): WebRtcMimicFramer =
         perPortMimicFramers[portIndex.coerceIn(0, 63)]
+
+    fun resolveCodecProfile(portIndex: Int): MediaTrackProfile =
+        observedCodecMode.resolveForPort(portIndex)
+
+    private val endpointLock = Any()
+
+    fun resetObservedCodecMode() {
+        if (observedCodecMode != MimicCodecMode.MIXED) {
+            observedCodecMode = MimicCodecMode.MIXED
+            scheduler.mimicCodecMode = MimicCodecMode.MIXED
+        }
+    }
+
+    fun onMimicCodecObserved(portIndex: Int, isAudio: Boolean) {
+        val next = when {
+            portIndex >= 2 && isAudio -> MimicCodecMode.OPUS_ONLY
+            portIndex < 2 && !isAudio -> MimicCodecMode.VP8_ONLY
+            portIndex < 2 && isAudio -> if (observedCodecMode == MimicCodecMode.VP8_ONLY) MimicCodecMode.MIXED else observedCodecMode
+            else -> if (observedCodecMode == MimicCodecMode.OPUS_ONLY) MimicCodecMode.MIXED else observedCodecMode
+        }
+        if (observedCodecMode != next) {
+            observedCodecMode = next
+            scheduler.mimicCodecMode = next
+            logger.info("[SESSION] Updated mimicCodecMode={} for client 0x{} (observed on portIdx={}, isAudio={})",
+                next, Integer.toHexString(tunnelIp), portIndex, isAudio)
+        }
+    }
     private val logger = LoggerFactory.getLogger(ClientSession::class.java)
     val endpoints = CopyOnWriteArrayList<ClientEndpoint>()
+    @Volatile
+    private var lastStaleCleanupNanos = 0L
+    @Volatile
+    var observedCodecMode: MimicCodecMode = MimicCodecMode.MIXED
+        private set
     val dnsStream = DnsStreamSession(sessionIndex = tunnelIp)
     val dnsLastSeenNanos = AtomicLong(0L)
 
@@ -104,10 +140,20 @@ class ClientSession(
     fun resolveActiveTier(): TransportTier {
         clientExplicitTier?.let { return it }
         val now = System.nanoTime()
-        val activeEps = endpoints.filter { (now - it.lastSeenNanos.get()) < 10_000_000_000L }
+        var hasRecentMimic = false
+        var hasAnyMimic = false
+        for (ep in endpoints) {
+            if (ep.isWebRtcMimic) {
+                hasAnyMimic = true
+                if ((now - ep.lastSeenNanos.get()) < 10_000_000_000L) {
+                    hasRecentMimic = true
+                    break
+                }
+            }
+        }
         return when {
-            activeEps.any { it.isWebRtcMimic } -> TransportTier.TIER_DIRECT
-            endpoints.any { it.isWebRtcMimic } -> TransportTier.TIER_DIRECT
+            hasRecentMimic -> TransportTier.TIER_DIRECT
+            hasAnyMimic -> TransportTier.TIER_DIRECT
             else -> activeTier
         }
     }
@@ -142,65 +188,83 @@ class ClientSession(
         address: InetSocketAddress,
         hasChannelData: Boolean = false,
         isWebRtcMimic: Boolean = false
-    ) {
-        val staleTimeoutNanos = scheduler.currentProfile.staleTimeoutNanos
-        cleanupStaleEndpoints(staleTimeoutNanos)
-        val existing = endpoints.firstOrNull {
-            it.address == address
-        }
+    ): Boolean = synchronized(endpointLock) {
+        val now = System.nanoTime()
+        val existing = endpoints.firstOrNull { it.address == address }
         if (existing != null) {
             existing.ctx = ctx
-            existing.lastSeenNanos.set(System.nanoTime())
+            existing.lastSeenNanos.set(now)
             if (isWebRtcMimic) existing.isWebRtcMimic = true
             if (hasChannelData) existing.hasChannelData = true
-        } else {
-            val localPort = (ctx.channel().localAddress() as? InetSocketAddress)?.port
-            if (configuredPorts.size > 1 && localPort != null && localPort in configuredPorts) {
-                endpoints.removeIf { ep ->
-                    (ep.ctx.channel().localAddress() as? InetSocketAddress)?.port == localPort
-                }
-            } else {
-                val now = System.nanoTime()
-                endpoints.removeIf { ep -> (now - ep.lastSeenNanos.get()) > 5_000_000_000L }
-                val maxCap = if (configuredPorts.size > 1) configuredPorts.size else 64
-                if (endpoints.size >= maxCap) {
-                    val oldest = endpoints.minByOrNull { it.lastSeenNanos.get() }
-                    if (oldest != null) {
-                        endpoints.remove(oldest)
-                    }
-                }
+            if ((now - lastStaleCleanupNanos) >= 1_000_000_000L) {
+                lastStaleCleanupNanos = now
+                cleanupStaleEndpoints(scheduler.currentProfile.staleTimeoutNanos)
             }
-            val portIdx = if (localPort != null && configuredPorts.size > 1) {
-                val idx = configuredPorts.indexOf(localPort)
-                if (idx >= 0) idx else endpoints.size
-            } else {
-                endpoints.size
-            }
-            endpoints.add(
-                ClientEndpoint(
-                    address = address,
-                    ctx = ctx,
-                    hasChannelData = hasChannelData,
-                    isWebRtcMimic = isWebRtcMimic,
-                    portIndex = portIdx,
-                    dtlsEngine = CovertDtlsEngine(isClient = false, portIndex = portIdx)
-                )
-            )
-            if (configuredPorts.size <= 1) {
-                endpoints.forEachIndexed { idx, ep -> ep.portIndex = idx }
-            }
-            scheduler.updateChannelCount(endpoints.size)
-            logger.info(
-                "[SESSION] Registered endpoint {} on local port {} (mimic={}, portIdx={}) for client 0x{}. Total active endpoints: {}",
-                address,
-                localPort,
-                isWebRtcMimic,
-                portIdx,
-                Integer.toHexString(tunnelIp),
-                endpoints.size
-            )
+            checkAndSyncTransportProfile()
+            return false
         }
+
+        lastStaleCleanupNanos = now
+        cleanupStaleEndpoints(scheduler.currentProfile.staleTimeoutNanos)
+
+        val localPort = (ctx.channel().localAddress() as? InetSocketAddress)?.port
+        if (configuredPorts.size > 1 && localPort != null && localPort in configuredPorts) {
+            endpoints.removeIf { ep ->
+                val samePort = (ep.ctx.channel().localAddress() as? InetSocketAddress)?.port == localPort
+                if (samePort) {
+                    onEndpointRemoved?.invoke(ep.address, this)
+                }
+                samePort
+            }
+        } else {
+            endpoints.removeIf { ep ->
+                val expired = (now - ep.lastSeenNanos.get()) > 5_000_000_000L
+                if (expired) {
+                    onEndpointRemoved?.invoke(ep.address, this)
+                }
+                expired
+            }
+            val maxCap = if (configuredPorts.size > 1) configuredPorts.size else 64
+            if (endpoints.size >= maxCap) {
+                val oldest = endpoints.minByOrNull { it.lastSeenNanos.get() }
+                if (oldest != null && endpoints.remove(oldest)) {
+                    onEndpointRemoved?.invoke(oldest.address, this)
+                }
+            }
+        }
+        val portIdx = if (localPort != null && configuredPorts.size > 1) {
+            val idx = configuredPorts.indexOf(localPort)
+            if (idx >= 0) idx else endpoints.size
+        } else {
+            endpoints.size
+        }
+        val addedEndpoint = ClientEndpoint(
+            address = address,
+            ctx = ctx,
+            hasChannelData = hasChannelData,
+            isWebRtcMimic = isWebRtcMimic,
+            createdAtNanos = now,
+            lastSeenNanos = AtomicLong(now),
+            portIndex = portIdx,
+            dtlsEngine = CovertDtlsEngine(isClient = false, portIndex = portIdx)
+        )
+        endpoints.add(addedEndpoint)
+        onEndpointAdded?.invoke(address, this)
+        if (configuredPorts.size <= 1) {
+            endpoints.forEachIndexed { idx, ep -> ep.portIndex = idx }
+        }
+        scheduler.updateChannelCount(endpoints.size)
+        logger.info(
+            "[SESSION] Registered endpoint {} on local port {} (mimic={}, portIdx={}) for client 0x{}. Total active endpoints: {}",
+            address,
+            localPort,
+            isWebRtcMimic,
+            portIdx,
+            Integer.toHexString(tunnelIp),
+            endpoints.size
+        )
         checkAndSyncTransportProfile()
+        return true
     }
 
     fun schedulePacket(
@@ -245,11 +309,57 @@ class ClientSession(
         }
     }
 
-    fun cleanupStaleEndpoints(inactivityTimeoutNanos: Long = 10_000_000_000L) {
+    /**
+     * Purges endpoints belonging to a prior session when the Noise counter resynchronizes,
+     * while preserving sibling channels already registered for the current session.
+     */
+    fun retainSessionEndpointsOnResync(keepAddress: InetSocketAddress): Unit = synchronized(endpointLock) {
+        val keepCreatedNanos = endpoints.firstOrNull { it.address == keepAddress }?.createdAtNanos
+            ?: System.nanoTime()
+        val removed = endpoints.removeIf { ep ->
+            val drop = ep.address != keepAddress && ep.lastSeenNanos.get() < keepCreatedNanos
+            if (drop) {
+                onEndpointRemoved?.invoke(ep.address, this)
+            }
+            drop
+        }
+        if (removed) {
+            if (configuredPorts.size <= 1) {
+                endpoints.forEachIndexed { idx, ep -> ep.portIndex = idx }
+            }
+            scheduler.updateChannelCount(endpoints.size.coerceAtLeast(1))
+        }
+    }
+
+    fun retainOnlyEndpoint(keepAddress: InetSocketAddress): Unit = synchronized(endpointLock) {
+        val removed = endpoints.removeIf { ep ->
+            val drop = ep.address != keepAddress
+            if (drop) {
+                onEndpointRemoved?.invoke(ep.address, this)
+            }
+            drop
+        }
+        if (removed) {
+            if (configuredPorts.size <= 1) {
+                endpoints.forEachIndexed { idx, ep -> ep.portIndex = idx }
+            }
+            scheduler.updateChannelCount(endpoints.size.coerceAtLeast(1))
+        }
+    }
+
+    fun clearEndpoints(): Unit = synchronized(endpointLock) {
+        for (ep in endpoints) {
+            onEndpointRemoved?.invoke(ep.address, this)
+        }
+        endpoints.clear()
+    }
+
+    fun cleanupStaleEndpoints(inactivityTimeoutNanos: Long = 10_000_000_000L): Unit = synchronized(endpointLock) {
         val now = System.nanoTime()
         val removed = endpoints.removeIf { ep ->
             val isStale = (now - ep.lastSeenNanos.get()) > inactivityTimeoutNanos
             if (isStale) {
+                onEndpointRemoved?.invoke(ep.address, this)
                 logger.warn("[SESSION] Pruning stale endpoint {} for client 0x{}. Inactive for {} ms",
                     ep.address, Integer.toHexString(tunnelIp), (now - ep.lastSeenNanos.get()) / 1_000_000L)
             }
@@ -278,6 +388,21 @@ class ClientSessionManager(
     private val keyRegistry = ConcurrentHashMap<Int, ByteArray>()
     private val revokedKeys = ConcurrentHashMap.newKeySet<Int>()
     private val sessionsByIp = ConcurrentHashMap<Int, ClientSession>()
+    private val sessionsByEndpoint = ConcurrentHashMap<InetSocketAddress, ClientSession>()
+
+    private fun createManagedSession(tunnelIp: Int, secret: ByteArray): ClientSession {
+        val noise = NoiseTunnelSession.createServer(
+            sharedSecret = secret,
+            sessionIndex = tunnelIp
+        )
+        return ClientSession(
+            tunnelIp = tunnelIp,
+            noiseSession = noise,
+            configuredPorts = configuredPorts,
+            onEndpointAdded = { addr, session -> sessionsByEndpoint[addr] = session },
+            onEndpointRemoved = { addr, session -> sessionsByEndpoint.remove(addr, session) }
+        )
+    }
 
     /**
      * Upserts an encryption key for a client tunnel IP.
@@ -293,11 +418,8 @@ class ClientSessionManager(
         keyRegistry[tunnelIp] = keyBytes
         val existingSession = sessionsByIp[tunnelIp]
         if (existingSession != null) {
-            val newNoise = NoiseTunnelSession.createServer(
-                sharedSecret = keyBytes,
-                sessionIndex = tunnelIp
-            )
-            sessionsByIp[tunnelIp] = ClientSession(tunnelIp = tunnelIp, noiseSession = newNoise, configuredPorts = configuredPorts)
+            existingSession.clearEndpoints()
+            sessionsByIp[tunnelIp] = createManagedSession(tunnelIp, keyBytes)
         }
     }
 
@@ -309,13 +431,37 @@ class ClientSessionManager(
         revokedKeys.add(tunnelIp)
         keyRegistry.remove(tunnelIp)
         val removed = sessionsByIp.remove(tunnelIp)
-        removed?.endpoints?.clear()
+        removed?.clearEndpoints()
         removed?.noiseSession?.resetReplayWindow()
     }
 
     fun isKeyActive(tunnelIp: Int): Boolean {
         if (revokedKeys.contains(tunnelIp)) return false
         return if (!dynamicKeysConfigured) true else keyRegistry.containsKey(tunnelIp)
+    }
+
+    /**
+     * Verifies a STUN Binding Request in O(1) for known endpoints before falling back to key scan.
+     */
+    fun verifyStunClient(
+        sender: InetSocketAddress,
+        bufView: BufferView,
+        pos: Int,
+        readable: Int,
+        defaultStunSecret: ByteArray,
+        defaultClientIp: Int
+    ): Pair<Int, ByteArray>? {
+        val knownSession = sessionsByEndpoint[sender]
+        if (knownSession != null) {
+            val knownSecret = getSecretForIp(knownSession.tunnelIp)
+            if (knownSecret != null && StunCodec.verifyMessageIntegrity(bufView, knownSecret, pos, readable)) {
+                return knownSession.tunnelIp to knownSecret
+            }
+        }
+        if (StunCodec.verifyMessageIntegrity(bufView, defaultStunSecret, pos, readable)) {
+            return defaultClientIp to defaultStunSecret
+        }
+        return findMatchingStunClient(bufView, pos, readable)
     }
 
     /**
@@ -383,11 +529,7 @@ class ClientSessionManager(
     fun getOrCreateSession(tunnelIp: Int): ClientSession? {
         val secret = getSecretForIp(tunnelIp) ?: return null
         return sessionsByIp.computeIfAbsent(tunnelIp) { ip ->
-            val noise = NoiseTunnelSession.createServer(
-                sharedSecret = secret,
-                sessionIndex = ip
-            )
-            ClientSession(tunnelIp = ip, noiseSession = noise, configuredPorts = configuredPorts)
+            createManagedSession(ip, secret)
         }
     }
 
@@ -395,11 +537,7 @@ class ClientSessionManager(
 
     fun getSession(tunnelIp: Int): ClientSession? = sessionsByIp[tunnelIp]
 
-    fun getSessionByEndpoint(address: InetSocketAddress): ClientSession? {
-        return sessionsByIp.values.firstOrNull { session ->
-            session.endpoints.any { it.address == address }
-        }
-    }
+    fun getSessionByEndpoint(address: InetSocketAddress): ClientSession? = sessionsByEndpoint[address]
 
     fun registerTraffic(
         tunnelIp: Int,

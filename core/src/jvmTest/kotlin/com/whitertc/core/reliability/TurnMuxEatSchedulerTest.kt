@@ -500,5 +500,105 @@ class TurnMuxEatSchedulerTest {
             assertEquals(TurnMuxEatScheduler.CLUSTER_A_INDEX, scheduler.getClusterForPath(i), "15ms paths must be classified as Fast Cluster A")
         }
     }
+
+    @Test
+    fun testDirectWebRtcFlowAffinityAndHealthMigration() {
+        val scheduler = TurnMuxEatScheduler(initialChannelCount = 8)
+        scheduler.setDirectWebRtcMode(true)
+        scheduler.mimicCodecMode = MimicCodecMode.VP8_ONLY
+
+        val flowA = createDummyIpv4Packet(srcPort = 51001, dstPort = 8089, payloadSize = 1080)
+        val flowB = createDummyIpv4Packet(srcPort = 51002, dstPort = 8089, payloadSize = 1080)
+        var nowNs = 10_000_000_000L
+
+        val firstPathA = scheduler.schedulePacket(flowA, 0, flowA.capacity(), nowNs).pathId
+        val firstPathB = scheduler.schedulePacket(flowB, 0, flowB.capacity(), nowNs + 100_000L).pathId
+        assertTrue(firstPathA != firstPathB, "Parallel TCP flows should spread across distinct ports")
+
+        // Send >100 KB of continuous TCP flow A: must stay pinned to firstPathA (zero mid-flight OoO switches)
+        for (i in 1..100) {
+            nowNs += 200_000L
+            val decision = scheduler.schedulePacket(flowA, 0, flowA.capacity(), nowNs)
+            assertEquals(firstPathA, decision.pathId, "TCP flow must remain pinned on healthy Direct path at pkt #$i")
+        }
+
+        // Degrade firstPathA with heavy packet loss (>3% EWMA) and verify migration
+        repeat(5) { step ->
+            scheduler.onTelemetryFeedback(
+                pathId = firstPathA,
+                sampleOwdUs = 50_000L,
+                deliveredBps = 2_000_000.0,
+                lostPkts = 10,
+                totalPkts = 20,
+                nowNs = nowNs + (step + 1) * 50_000_000L
+            )
+        }
+        val migratedPathA = scheduler.schedulePacket(flowA, 0, flowA.capacity(), nowNs + 300_000_000L).pathId
+        assertTrue(migratedPathA != firstPathA, "Flow should migrate off degraded port when EWMA loss exceeds threshold")
+    }
+
+    @Test
+    fun testDirectWebRtcCongestionPacingBackoffAndRecovery() {
+        val scheduler = TurnMuxEatScheduler(initialChannelCount = 8)
+        scheduler.setDirectWebRtcMode(true)
+        var nowNs = 20_000_000_000L
+
+        val initialRateBps = scheduler.directPacer.pacingRateBps
+        assertTrue(initialRateBps > 500_000_000L, "Initial Direct pacer rate starts high before congestion")
+
+        // Establish 50ms baseline OWD at 24 Mbps delivered
+        scheduler.onTelemetryFeedback(
+            pathId = 2,
+            sampleOwdUs = 50_000L,
+            deliveredBps = 3_000_000.0,
+            lostPkts = 0,
+            totalPkts = 100,
+            nowNs = nowNs
+        )
+
+        // Test that stale 0-packet reports do NOT trigger congestion backoff on Direct mode
+        scheduler.onTelemetryFeedback(
+            pathId = 2,
+            sampleOwdUs = 250_000L,
+            deliveredBps = 0.0,
+            lostPkts = 0,
+            totalPkts = 0,
+            nowNs = nowNs + 25_000_000L
+        )
+        assertEquals(initialRateBps, scheduler.directPacer.pacingRateBps, "Zero-packet stale feedback must not throttle Direct pacer")
+
+        // Inject +80ms standing queue spike (> 60ms Direct bufferbloat threshold) with real packets
+        nowNs += 50_000_000L
+        scheduler.onTelemetryFeedback(
+            pathId = 2,
+            sampleOwdUs = 130_000L,
+            deliveredBps = 3_000_000.0,
+            lostPkts = 0,
+            totalPkts = 100,
+            nowNs = nowNs
+        )
+
+        val backedOffRateBps = scheduler.directPacer.pacingRateBps
+        assertTrue(
+            backedOffRateBps < 100_000_000L,
+            "Direct pacer must back off near delivered bottleneck rate on +80ms queue spike (was $backedOffRateBps)"
+        )
+
+        // Clean delivery should smoothly probe upward again
+        repeat(5) { step ->
+            scheduler.onTelemetryFeedback(
+                pathId = 2,
+                sampleOwdUs = 50_000L,
+                deliveredBps = 3_500_000.0,
+                lostPkts = 0,
+                totalPkts = 100,
+                nowNs = nowNs + (step + 1) * 120_000_000L
+            )
+        }
+        assertTrue(
+            scheduler.directPacer.pacingRateBps > backedOffRateBps,
+            "Clean delivery feedback must probe Direct pacing rate upward"
+        )
+    }
 }
 

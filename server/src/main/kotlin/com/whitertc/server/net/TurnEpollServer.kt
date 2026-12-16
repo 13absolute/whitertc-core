@@ -16,7 +16,6 @@ import io.netty.channel.nio.NioEventLoopGroup
 import io.netty.channel.socket.DatagramChannel
 import io.netty.channel.socket.DatagramPacket
 import io.netty.channel.socket.nio.NioDatagramChannel
-import io.netty.channel.unix.UnixChannelOption
 import org.slf4j.LoggerFactory
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
@@ -56,7 +55,11 @@ class TurnEpollServer(
             NioDatagramChannel::class.java
         }
 
-        logger.info("Starting TurnEpollServer on ports $listenPorts using ${if (useEpoll) "Linux Epoll (recvmmsg)" else "NIO"}")
+        logger.info(
+            "Starting TurnEpollServer on ports {} using {}",
+            listenPorts,
+            if (useEpoll) "Linux Epoll (recvmmsg)" else "NIO (reason: ${Epoll.unavailabilityCause()?.message})"
+        )
 
         val bootstrap = Bootstrap()
             .group(group)
@@ -66,9 +69,8 @@ class TurnEpollServer(
             .option(ChannelOption.SO_SNDBUF, 8 * 1024 * 1024)
 
         if (useEpoll) {
-            bootstrap.option(UnixChannelOption.SO_REUSEPORT, true)
-            // Activates recvmmsg / sendmmsg batching in Netty Epoll:
-            bootstrap.option(EpollChannelOption.MAX_DATAGRAM_PAYLOAD_SIZE, 1420)
+            // Activates recvmmsg / sendmmsg in Netty Epoll:
+            bootstrap.option(EpollChannelOption.MAX_DATAGRAM_PAYLOAD_SIZE, 2048)
             bootstrap.option(ChannelOption.MAX_MESSAGES_PER_READ, 64)
         }
 
@@ -90,15 +92,7 @@ class TurnEpollServer(
             val primaryCh = bootstrap.bind(InetSocketAddress(port)).sync().channel()
             channels.add(primaryCh)
             val boundPort = (primaryCh.localAddress() as? InetSocketAddress)?.port ?: port
-
-            if (useEpoll && workerThreads > 1) {
-                // Bind multiple sockets to the same port across CPU cores (SO_REUSEPORT)
-                repeat(workerThreads - 1) {
-                    val ch = bootstrap.bind(InetSocketAddress(boundPort)).sync().channel()
-                    channels.add(ch)
-                }
-            }
-            logger.info("TurnEpollServer is listening on UDP port $boundPort (SO_REUSEPORT=$useEpoll)")
+            logger.info("TurnEpollServer is listening on UDP port $boundPort (epoll=$useEpoll)")
         }
     }
 

@@ -118,7 +118,7 @@ def cmd_add(args):
     quota_msg = f", квота: {quota_gb} GB" if quota_gb else ""
     mode_msg = ", режим: DNS" if mode == "dns" else ""
     print(f"{CLR_CYAN}Создание клиента '{name}' на {days} дн{quota_msg}{mode_msg}...{CLR_RESET}")
-    payload = {"type": "create_user", "name": name, "days": days, "mode": mode}
+    payload = {"type": "create_user", "name": name, "days": days}
     if quota_gb:
         payload["quotaGb"] = quota_gb
     res = send_rpc(payload)
@@ -126,6 +126,9 @@ def cmd_add(args):
     if res.get("type") == "user_created":
         user = res["user"]
         link = res["whiteLink"]
+        if mode == "dns" and "&mode=dns" not in link and "#" in link:
+            base, frag = link.split("#", 1)
+            link = f"{base}&mode=dns#{frag}"
         exp = format_timestamp(user.get("expiresAtMs", 0))
         quota_bytes = user.get("quotaBytes")
         q_str = f" / {format_bytes(quota_bytes)}" if quota_bytes else " (безлимит)"

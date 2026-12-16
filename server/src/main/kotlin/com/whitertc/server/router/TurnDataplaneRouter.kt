@@ -52,10 +52,28 @@ class TurnDataplaneRouter(
     private val stunSecretBytes = config.stunSecret.toByteArray(Charsets.UTF_8).copyOf(32)
     private val mimicFramer = WebRtcMimicFramer(noiseAeadKey = stunSecretBytes)
 
+    private data class StunTxId(val hi: Long, val lo: Int) {
+        companion object {
+            fun fromBytes(bytes: ByteArray): StunTxId {
+                var hi = 0L
+                val hiLimit = minOf(bytes.size, 8)
+                for (i in 0 until hiLimit) {
+                    hi = (hi shl 8) or (bytes[i].toLong() and 0xFFL)
+                }
+                var lo = 0
+                val loLimit = minOf(bytes.size, 12)
+                for (i in 8 until loLimit) {
+                    lo = (lo shl 8) or (bytes[i].toInt() and 0xFF)
+                }
+                return StunTxId(hi, lo)
+            }
+        }
+    }
+
     // Bounded STUN transaction ID replay cache (LRU 2048 entries)
     private val recentStunTransactions = Collections.newSetFromMap(
-        object : LinkedHashMap<String, Boolean>(256, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+        object : LinkedHashMap<StunTxId, Boolean>(256, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<StunTxId, Boolean>?): Boolean {
                 return size > 2048
             }
         }
@@ -245,7 +263,7 @@ class TurnDataplaneRouter(
             val keys = endpoint.dtlsEngine.exportedKeys
             if (keys != null) {
                 val framer = session.mimicFramerForPort(endpoint.portIndex)
-                val profile = MediaTrackProfile.forPortIndex(endpoint.portIndex)
+                val profile = session.resolveCodecProfile(endpoint.portIndex)
                 val isAudio = !profile.isVideoVp8
                 val ssrc = if (isAudio) framer.audioSsrc else framer.videoSsrc
                 val clockRate = profile.clockRateHz
@@ -328,17 +346,22 @@ class TurnDataplaneRouter(
             return // Only ICE Binding Requests allowed
         }
 
-        // 4. Verify MESSAGE-INTEGRITY (HMAC-SHA1) with shared server secret or registered client secret
-        val matchedClient = if (StunCodec.verifyMessageIntegrity(bufView, stunSecretBytes, pos, readable)) {
-            DEFAULT_CLIENT_IP to stunSecretBytes
-        } else {
-            sessionManager.findMatchingStunClient(bufView, pos, readable)
-        }
+        // 4. Verify MESSAGE-INTEGRITY (HMAC-SHA1) with known endpoint secret, shared server secret, or registered client secret
+        val matchedClient = sessionManager.verifyStunClient(
+            sender = msg.sender(),
+            bufView = bufView,
+            pos = pos,
+            readable = readable,
+            defaultStunSecret = stunSecretBytes,
+            defaultClientIp = DEFAULT_CLIENT_IP
+        )
 
         if (matchedClient == null) {
-            val miAttr = stunMsg.getAttribute(StunCodec.ATTR_MESSAGE_INTEGRITY) as? StunCodec.StunAttribute.MessageIntegrity
-            logger.warn("STUN Binding Request failed MESSAGE-INTEGRITY from {}: keyLen={}, miHex={}",
-                msg.sender(), stunSecretBytes.size, miAttr?.hmac?.joinToString("") { "%02x".format(it) })
+            if (logger.isWarnEnabled) {
+                val miAttr = stunMsg.getAttribute(StunCodec.ATTR_MESSAGE_INTEGRITY) as? StunCodec.StunAttribute.MessageIntegrity
+                logger.warn("STUN Binding Request failed MESSAGE-INTEGRITY from {}: keyLen={}, miHex={}",
+                    msg.sender(), stunSecretBytes.size, miAttr?.hmac?.joinToString("") { "%02x".format(it) })
+            }
             return // Silent drop (anti-probing)
         }
 
@@ -353,12 +376,12 @@ class TurnDataplaneRouter(
         }
 
         // 6. Anti-replay check on 96-bit Transaction ID (defeat TSPU replay probes)
-        val txHex = stunMsg.transactionId.joinToString("") { "%02x".format(it) }
+        val txId = StunTxId.fromBytes(stunMsg.transactionId)
         val isNew = synchronized(recentStunTransactions) {
-            recentStunTransactions.add(txHex)
+            recentStunTransactions.add(txId)
         }
         if (!isNew) {
-            logger.debug("Replayed STUN Binding Request {} from {} silently dropped", txHex, msg.sender())
+            logger.debug("Replayed STUN Binding Request {} from {} silently dropped", txId, msg.sender())
             return // Silent drop (anti-replay)
         }
 
@@ -367,7 +390,7 @@ class TurnDataplaneRouter(
         packetsIn.incrementAndGet()
 
         val session = sessionManager.getOrCreateSession(tunnelIp) ?: return
-        session.registerOrUpdateEndpoint(ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
+        val isNewEndpoint = session.registerOrUpdateEndpoint(ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
         val endpoint = session.endpoints.firstOrNull { it.address == msg.sender() }
         endpoint?.dtlsEngine?.onStunBindingValidated()
 
@@ -377,14 +400,62 @@ class TurnDataplaneRouter(
             clientAddress = msg.sender(),
             serverIcePwd = effectiveSecret
         )
-        ctx.writeAndFlush(DatagramPacket(Unpooled.wrappedBuffer(respBytes), msg.sender()))
+        ctx.writeAndFlush(DatagramPacket(Unpooled.wrappedBuffer(respBytes), msg.sender()), ctx.voidPromise())
         val localPort = (ctx.channel().localAddress() as? InetSocketAddress)?.port
         val clientIpStr = ClientSessionManager.intToIp(tunnelIp)
-        logger.info("[STUN] ICE-Lite handshake success for {} (tunnelIp={}) on local port {}",
-            msg.sender(), clientIpStr, localPort)
         if (config.devMode) {
+            logger.info("[STUN] ICE-Lite handshake success for {} (tunnelIp={}) on local port {}",
+                msg.sender(), clientIpStr, localPort)
             writeDevLog("STUN", "ICE-Lite handshake success for ${msg.sender()} (tunnelIp=$clientIpStr) on local port $localPort")
+        } else if (isNewEndpoint) {
+            logger.info("[STUN] ICE-Lite handshake success for {} (tunnelIp={}) on local port {}",
+                msg.sender(), clientIpStr, localPort)
+        } else {
+            logger.debug("[STUN] ICE-Lite keepalive success for {} (tunnelIp={}) on local port {}",
+                msg.sender(), clientIpStr, localPort)
         }
+    }
+
+    private fun tryHandleBalancedSrtpChunk(
+        msg: DatagramPacket,
+        bufView: BufferView,
+        offset: Int,
+        readable: Int
+    ): Boolean {
+        val chunk = mimicFramer.unframeSrtpPacket(bufView, offset, readable) ?: return false
+        bytesIn.addAndGet(readable.toLong())
+        packetsIn.incrementAndGet()
+
+        val session = sessionManager.getSessionByEndpoint(msg.sender())
+            ?: sessionManager.getSession(DEFAULT_CLIENT_IP)
+        val endpoint = session?.endpoints?.firstOrNull { it.address == msg.sender() }
+        endpoint?.rtcpEngine?.onRtpPacketReceived(
+            senderSsrc = chunk.senderSsrc,
+            rtpSeq = chunk.rtpSeq,
+            rtpTimestamp = chunk.rtpTimestamp,
+            twccSeq = chunk.twccSeq,
+            arrivalNanos = System.nanoTime()
+        )
+
+        val payload = chunk.slicePayload
+        var readPos = 0
+        while (readPos + 2 <= payload.size) {
+            val pktLen = ((payload[readPos].toInt() and 0xFF) shl 8) or (payload[readPos + 1].toInt() and 0xFF)
+            if (pktLen <= 0 || readPos + 2 + pktLen > payload.size) break
+            val innerPkt = payload.copyOfRange(readPos + 2, readPos + 2 + pktLen)
+            if (session != null && session.tunnelIp != DEFAULT_CLIENT_IP) {
+                StatelessNat44.translateSourceIp(
+                    buffer = BufferView.wrap(innerPkt),
+                    ipOffset = 0,
+                    totalPacketLen = innerPkt.size,
+                    oldIp = DEFAULT_CLIENT_IP,
+                    newIp = session.tunnelIp
+                )
+            }
+            tunDevice.writePacket(ByteBuffer.wrap(innerPkt), innerPkt.size)
+            readPos += 2 + pktLen
+        }
+        return true
     }
 
     private fun handleInboundRtpOrMimic(
@@ -394,72 +465,21 @@ class TurnDataplaneRouter(
         readable: Int
     ) {
         val bufView = nioBuf.asBufferView()
+        val startPos = nioBuf.position()
 
-        // 1. Single-pass balanced video batch SRTP deframing
-        val chunk = mimicFramer.unframeSrtpPacket(bufView, nioBuf.position(), readable)
-        if (chunk != null) {
-            bytesIn.addAndGet(readable.toLong())
-            packetsIn.incrementAndGet()
-
-            val session = sessionManager.getSessionByEndpoint(msg.sender())
-                ?: sessionManager.getSession(DEFAULT_CLIENT_IP)
-            val endpoint = session?.endpoints?.firstOrNull { it.address == msg.sender() }
-            endpoint?.rtcpEngine?.onRtpPacketReceived(
-                senderSsrc = chunk.senderSsrc,
-                rtpSeq = chunk.rtpSeq,
-                rtpTimestamp = chunk.rtpTimestamp,
-                twccSeq = chunk.twccSeq,
-                arrivalNanos = System.nanoTime()
-            )
-
-            val payload = chunk.slicePayload
-            var readPos = 0
-            while (readPos + 2 <= payload.size) {
-                val pktLen = ((payload[readPos].toInt() and 0xFF) shl 8) or (payload[readPos + 1].toInt() and 0xFF)
-                if (pktLen <= 0 || readPos + 2 + pktLen > payload.size) break
-                val innerPkt = payload.copyOfRange(readPos + 2, readPos + 2 + pktLen)
-                if (session != null && session.tunnelIp != DEFAULT_CLIENT_IP) {
-                    StatelessNat44.translateSourceIp(
-                        buffer = BufferView.wrap(innerPkt),
-                        ipOffset = 0,
-                        totalPacketLen = innerPkt.size,
-                        oldIp = DEFAULT_CLIENT_IP,
-                        newIp = session.tunnelIp
-                    )
-                }
-                tunDevice.writePacket(ByteBuffer.wrap(innerPkt), innerPkt.size)
-                readPos += 2 + pktLen
-            }
-            return
-        }
-
-        // 2. Direct WebRTC VP8/Opus cleartext framing + NoiseTunnelSession
-        val mimicDeframed = mimicFramer.deframePacket(bufView, nioBuf.position(), readable)
+        // 1. Direct WebRTC VP8/Opus cleartext framing + NoiseTunnelSession (fast path: zero trial crypto)
+        val mimicDeframed = mimicFramer.deframePacket(bufView, startPos, readable)
         if (mimicDeframed != null) {
-            bytesIn.addAndGet(readable.toLong())
-            packetsIn.incrementAndGet()
-
-            val sessionPre = sessionManager.getSessionByEndpoint(msg.sender())
-                ?: sessionManager.getSession(DEFAULT_CLIENT_IP)
-            val endpoint = sessionPre?.endpoints?.firstOrNull { it.address == msg.sender() }
-            if (endpoint != null) {
-                endpoint.rtcpEngine?.onRtpPacketReceived(
-                    senderSsrc = mimicDeframed.ssrc,
-                    rtpSeq = mimicDeframed.rtpSeq,
-                    rtpTimestamp = mimicDeframed.rtpTimestamp,
-                    twccSeq = if (mimicDeframed.twccSeq >= 0) mimicDeframed.twccSeq else mimicDeframed.rtpSeq,
-                    arrivalNanos = System.nanoTime()
-                )
-            }
-
             val cipherSlice = mimicDeframed.payload
             if (cipherSlice.capacity() < 1) return
 
-            val aadOffset = nioBuf.position()
+            val aadOffset = startPos
             val aadLen = mimicDeframed.headerLen
-            val cipherOffset = nioBuf.position() + aadLen
+            val cipherOffset = startPos + aadLen
 
             if (TarotFecController.isParityPacket(cipherSlice)) {
+                bytesIn.addAndGet(readable.toLong())
+                packetsIn.incrementAndGet()
                 val session = sessionManager.getSessionByEndpoint(msg.sender())
                     ?: sessionManager.getSession(DEFAULT_CLIENT_IP)
                     ?: return
@@ -485,62 +505,86 @@ class TurnDataplaneRouter(
                 return
             }
 
-            if (cipherSlice.capacity() < NoiseTunnelSession.CRYPTO_OVERHEAD) return
+            if (cipherSlice.capacity() >= NoiseTunnelSession.CRYPTO_OVERHEAD) {
+                val sessionIndex = cipherSlice.getInt(0)
+                val tunnelIp = resolveTunnelIp(sessionIndex)
 
-            val sessionIndex = cipherSlice.getInt(0)
-            val tunnelIp = resolveTunnelIp(sessionIndex)
+                val session = sessionManager.getSessionByEndpoint(msg.sender())
+                    ?: sessionManager.getSession(tunnelIp)
+                    ?: sessionManager.getOrCreateSession(tunnelIp)
 
-            val session = sessionManager.getSessionByEndpoint(msg.sender())
-                ?: sessionManager.getSession(tunnelIp)
-                ?: sessionManager.getOrCreateSession(tunnelIp)
-                ?: return
+                if (session != null) {
+                    val seq = cipherSlice.getLong(4)
 
-            val seq = cipherSlice.getLong(4)
-            session.fecController.onIncomingDataPacket(seq, cipherSlice)
+                    val plainLen = session.noiseSession.decryptInPlace(
+                        buffer = bufView,
+                        frameOffset = cipherOffset,
+                        frameLen = cipherSlice.capacity(),
+                        aadOffset = aadOffset,
+                        aadLen = aadLen
+                    )
 
-            val plainLen = session.noiseSession.decryptInPlace(
-                buffer = bufView,
-                frameOffset = cipherOffset,
-                frameLen = cipherSlice.capacity(),
-                aadOffset = aadOffset,
-                aadLen = aadLen
-            )
+                    if (plainLen > 0) {
+                        session.fecController.onIncomingDataPacket(seq, cipherSlice)
+                        bytesIn.addAndGet(readable.toLong())
+                        packetsIn.incrementAndGet()
+                        if (session.noiseSession.takeSessionResynced()) {
+                            logger.info("Client session 0x${Integer.toHexString(tunnelIp)} resynchronized counter to $seq. Resetting FEC state and purging stale endpoints.")
+                            session.fecController.reset()
+                            session.resetObservedCodecMode()
+                            session.retainSessionEndpointsOnResync(msg.sender())
+                        }
+                        val endpoint = session.endpoints.firstOrNull { it.address == msg.sender() }
+                        endpoint?.let { session.onMimicCodecObserved(it.portIndex, mimicDeframed.isAudio) }
+                        endpoint?.rtcpEngine?.onRtpPacketReceived(
+                            senderSsrc = mimicDeframed.ssrc,
+                            rtpSeq = mimicDeframed.rtpSeq,
+                            rtpTimestamp = mimicDeframed.rtpTimestamp,
+                            twccSeq = if (mimicDeframed.twccSeq >= 0) mimicDeframed.twccSeq else mimicDeframed.rtpSeq,
+                            arrivalNanos = System.nanoTime()
+                        )
+                        session.registerOrUpdateEndpoint(ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
+                        session.totalBytesIn.addAndGet(readable.toLong())
+                        session.totalPacketsIn.incrementAndGet()
 
-            if (plainLen > 0) {
-                session.registerOrUpdateEndpoint(ctx, msg.sender(), hasChannelData = false, isWebRtcMimic = true)
-                session.totalBytesIn.addAndGet(readable.toLong())
-                session.totalPacketsIn.incrementAndGet()
-
-                if (session.noiseSession.takeSessionResynced()) {
-                    logger.info("Client session 0x${Integer.toHexString(tunnelIp)} resynchronized counter to $seq. Resetting FEC state and purging stale endpoints.")
-                    session.fecController.reset()
-                    session.endpoints.removeIf { it.address != msg.sender() }
-                }
-                dispatchDecryptedFromDns(
-                    session = session,
-                    buffer = bufView,
-                    plainOffset = cipherOffset + NoiseTunnelSession.HEADER_SIZE,
-                    plainLen = plainLen
-                )
-            } else if (plainLen == NoiseTunnelSession.ERR_REPLAY) {
-                logger.debug("Anti-replay duplicate drop: seq={} from {}", seq, msg.sender())
-            } else {
-                logger.debug(
-                    "Server decrypt failed: code={}, error='{}', seq={}, cipherLen={} from {}",
-                    plainLen,
-                    session.noiseSession.lastDecryptError,
-                    seq,
-                    cipherSlice.capacity(),
-                    msg.sender()
-                )
-                if (config.devMode) {
-                    writeDevLog("CIPHER-WARN", "Decrypt failed: code=$plainLen error='${session.noiseSession.lastDecryptError}' seq=$seq cipherLen=${cipherSlice.capacity()} from ${msg.sender()}")
+                        dispatchDecryptedFromDns(
+                            session = session,
+                            buffer = bufView,
+                            plainOffset = cipherOffset + NoiseTunnelSession.HEADER_SIZE,
+                            plainLen = plainLen
+                        )
+                        return
+                    } else if (tryHandleBalancedSrtpChunk(msg, bufView, startPos, readable)) {
+                        return
+                    } else if (plainLen == NoiseTunnelSession.ERR_REPLAY) {
+                        bytesIn.addAndGet(readable.toLong())
+                        packetsIn.incrementAndGet()
+                        logger.debug("Anti-replay duplicate drop: seq={} from {}", seq, msg.sender())
+                        return
+                    } else {
+                        logger.debug(
+                            "Server decrypt failed: code={}, error='{}', seq={}, cipherLen={} from {}",
+                            plainLen,
+                            session.noiseSession.lastDecryptError,
+                            seq,
+                            cipherSlice.capacity(),
+                            msg.sender()
+                        )
+                        if (config.devMode) {
+                            writeDevLog("CIPHER-WARN", "Decrypt failed: code=$plainLen error='${session.noiseSession.lastDecryptError}' seq=$seq cipherLen=${cipherSlice.capacity()} from ${msg.sender()}")
+                        }
+                        return
+                    }
                 }
             }
+        }
+
+        // 2. Fallback to single-pass balanced video batch SRTP deframing
+        if (tryHandleBalancedSrtpChunk(msg, bufView, startPos, readable)) {
             return
         }
 
-        // Fallback to legacy framing if packet was not VP8/Opus mimicry
+        // 3. Fallback to legacy framing if packet was not VP8/Opus mimicry
         handleInboundLegacy(ctx, msg, nioBuf, readable)
     }
 
@@ -613,7 +657,7 @@ class TurnDataplaneRouter(
             if (session.noiseSession.takeSessionResynced()) {
                 logger.info("Client session 0x${Integer.toHexString(tunnelIp)} resynchronized counter to $seq. Resetting FEC state and purging stale endpoints.")
                 session.fecController.reset()
-                session.endpoints.removeIf { it.address != msg.sender() }
+                session.retainOnlyEndpoint(msg.sender())
             }
             dispatchDecryptedFromDns(
                 session = session,
@@ -778,6 +822,16 @@ class TurnDataplaneRouter(
         return true
     }
 
+    private fun sendUdpPacket(
+        ctx: ChannelHandlerContext,
+        address: InetSocketAddress,
+        slice: ByteBuffer
+    ) {
+        val byteBuf = ctx.alloc().ioBuffer(slice.remaining())
+        byteBuf.writeBytes(slice)
+        ctx.writeAndFlush(DatagramPacket(byteBuf, address), ctx.voidPromise())
+    }
+
     private fun runTunToNettyLoop() {
         val tunBuffer = ByteBuffer.allocateDirect(config.mtu + 1024)
         val telemBuffer = ByteBuffer.allocateDirect(4096)
@@ -798,7 +852,7 @@ class TurnDataplaneRouter(
 
             if (readBytes <= 0) {
                 if (!isRunning.get() || readBytes < 0) break
-                LockSupport.parkNanos(1_000_000L)
+                tunDevice.awaitReadable(100)
                 continue
             }
             tunBuffer.limit(tunBuffer.capacity())
@@ -871,7 +925,9 @@ class TurnDataplaneRouter(
                 while (true) {
                     val pacingWaitNs = session.scheduler.getPacingWaitNanos(System.nanoTime(), readBytes)
                     if (pacingWaitNs <= 0L) break
-                    LockSupport.parkNanos(pacingWaitNs.coerceAtMost(10_000_000L))
+                    val boundedWaitNs = pacingWaitNs.coerceAtMost(10_000_000L)
+                    LockSupport.parkNanos(boundedWaitNs)
+                    session.scheduler.recordPacingSleep(boundedWaitNs)
                 }
 
                 val scheduled = session.schedulePacket(
@@ -911,7 +967,7 @@ class TurnDataplaneRouter(
 
                     if (endpoint.isWebRtcMimic) {
                         val framer = session.mimicFramerForPort(pathId)
-                        val profile = MediaTrackProfile.forPortIndex(pathId)
+                        val profile = session.resolveCodecProfile(pathId)
                         val isAudio = !profile.isVideoVp8
                         val headerLen = if (isAudio) WebRtcMimicFramer.OPUS_HEADER_LEN else WebRtcMimicFramer.VP8_HEADER_LEN
                         val outerHeaderOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE - headerLen
@@ -948,8 +1004,7 @@ class TurnDataplaneRouter(
                             position(outerHeaderOffset)
                             limit(outerHeaderOffset + headerLen + cipherLen)
                         }
-                        val byteBuf = Unpooled.copiedBuffer(packetSlice)
-                        endpoint.ctx.writeAndFlush(DatagramPacket(byteBuf, endpoint.address))
+                        sendUdpPacket(endpoint.ctx, endpoint.address, packetSlice)
                         session.totalBytesOut.addAndGet((headerLen + cipherLen).toLong())
                         session.totalPacketsOut.incrementAndGet()
                         val mediaOctets = (headerLen + cipherLen - WebRtcMimicFramer.RTP_CLEAR_HEADER_LEN).coerceAtLeast(0)
@@ -965,7 +1020,7 @@ class TurnDataplaneRouter(
                             val parityDataLen = TarotFecController.getParityPacketLength(parityBuf, BUFFER_HEADROOM)
                             val parityPathId = parityScheduled?.second?.pathId ?: pathId
                             val parityFramer = session.mimicFramerForPort(parityPathId)
-                            val parityProfile = MediaTrackProfile.forPortIndex(parityPathId)
+                            val parityProfile = session.resolveCodecProfile(parityPathId)
                             val parityIsAudio = !parityProfile.isVideoVp8
                             val parityHeaderLen = if (parityIsAudio) WebRtcMimicFramer.OPUS_HEADER_LEN else WebRtcMimicFramer.VP8_HEADER_LEN
                             val parityHeaderOffset = BUFFER_HEADROOM - parityHeaderLen
@@ -978,8 +1033,7 @@ class TurnDataplaneRouter(
                                 position(parityHeaderOffset)
                                 limit(BUFFER_HEADROOM + parityDataLen)
                             }
-                            val parityByteBuf = Unpooled.copiedBuffer(paritySlice)
-                            parityEndpoint.ctx.writeAndFlush(DatagramPacket(parityByteBuf, parityEndpoint.address))
+                            sendUdpPacket(parityEndpoint.ctx, parityEndpoint.address, paritySlice)
                             val parityOctets = (parityHeaderLen + parityDataLen - WebRtcMimicFramer.RTP_CLEAR_HEADER_LEN).coerceAtLeast(0)
                             parityEndpoint.rtcpEngine?.onRtpPacketSent(parityOctets)
                         }
@@ -1011,8 +1065,7 @@ class TurnDataplaneRouter(
                         if (decision != null && pathId in diagPathDnSends.indices) {
                             diagPathDnSends[pathId]++
                         }
-                        val byteBuf = Unpooled.copiedBuffer(framed.nioBuffer)
-                        endpoint.ctx.writeAndFlush(DatagramPacket(byteBuf, endpoint.address))
+                        sendUdpPacket(endpoint.ctx, endpoint.address, framed.nioBuffer)
                         session.totalBytesOut.addAndGet(framed.capacity().toLong())
                         session.totalPacketsOut.incrementAndGet()
 
@@ -1030,8 +1083,7 @@ class TurnDataplaneRouter(
                                 includeChannelData = parityEndpoint.hasChannelData
                             )
 
-                            val parityByteBuf = Unpooled.copiedBuffer(framedParity.nioBuffer)
-                            parityEndpoint.ctx.writeAndFlush(DatagramPacket(parityByteBuf, parityEndpoint.address))
+                            sendUdpPacket(parityEndpoint.ctx, parityEndpoint.address, framedParity.nioBuffer)
                         }
                     }
 
@@ -1078,15 +1130,20 @@ class TurnDataplaneRouter(
         sb.append(" sched=").append(session.scheduler.snapshotDiag(nowNs))
         sb.append(" subpath=").append(session.subpathTracker.snapshotDiag(nowNs))
         val diagStr = sb.toString()
-        logger.info("[TURN-DIAG] sb-srv {}", diagStr)
         if (config.devMode) {
+            logger.info("[TURN-DIAG] sb-srv {}", diagStr)
             val clientIpStr = ClientSessionManager.intToIp(session.tunnelIp)
             val modeStr = if (session.isDirectWebRtc) "DIRECT" else "RELAY"
             writeDevLog("TURN-DIAG", "client=$clientIpStr mode=$modeStr $diagStr")
+        } else {
+            logger.debug("[TURN-DIAG] sb-srv {}", diagStr)
         }
     }
 
-    private fun maybeSendServerTelemetry(session: ClientSession, buffer: ByteBuffer) {
+    private fun maybeSendServerTelemetry(
+        session: ClientSession,
+        buffer: ByteBuffer
+    ) {
         if (!session.subpathTracker.isFeedbackDue(intervalNs = 40_000_000L)) return
         val reports = session.subpathTracker.generateFeedbackReports()
         if (reports.isEmpty()) return
@@ -1114,7 +1171,7 @@ class TurnDataplaneRouter(
 
         if (endpoint.isWebRtcMimic) {
             val framer = session.mimicFramerForPort(endpoint.portIndex)
-            val profile = MediaTrackProfile.forPortIndex(endpoint.portIndex)
+            val profile = session.resolveCodecProfile(endpoint.portIndex)
             val isVideo = profile.isVideoVp8
             val headerLen = if (isVideo) WebRtcMimicFramer.VP8_HEADER_LEN else WebRtcMimicFramer.OPUS_HEADER_LEN
             val outerHeaderOffset = BUFFER_HEADROOM - NoiseTunnelSession.HEADER_SIZE - headerLen
@@ -1134,8 +1191,7 @@ class TurnDataplaneRouter(
                 position(outerHeaderOffset)
                 limit(outerHeaderOffset + headerLen + cipherLen)
             }
-            val byteBuf = Unpooled.copiedBuffer(packetSlice)
-            endpoint.ctx.writeAndFlush(DatagramPacket(byteBuf, endpoint.address))
+            sendUdpPacket(endpoint.ctx, endpoint.address, packetSlice)
             val telemOctets = (headerLen + cipherLen - WebRtcMimicFramer.RTP_CLEAR_HEADER_LEN).coerceAtLeast(0)
             endpoint.rtcpEngine?.onRtpPacketSent(telemOctets)
         } else {
@@ -1153,8 +1209,7 @@ class TurnDataplaneRouter(
                 includeChannelData = endpoint.hasChannelData
             )
 
-            val byteBuf = Unpooled.copiedBuffer(framed.nioBuffer)
-            endpoint.ctx.writeAndFlush(DatagramPacket(byteBuf, endpoint.address))
+            sendUdpPacket(endpoint.ctx, endpoint.address, framed.nioBuffer)
         }
     }
 

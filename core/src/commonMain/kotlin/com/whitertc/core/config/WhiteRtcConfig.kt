@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import com.whitertc.core.ipc.IpcVpnConfig
+import com.whitertc.core.protocol.MimicCodecMode
 import com.whitertc.core.protocol.WebRtcMimicFramer
 import com.whitertc.core.provider.RelayProviderRegistry
 
@@ -37,7 +38,8 @@ data class WhiteRtcConfig(
     val dnsStealthLabels: Boolean = false,
     val dnsMaxQps: Double = 0.0,
     val dnsAutoScan: Boolean = true,
-    val dnsSyncUrl: String = ""
+    val dnsSyncUrl: String = "",
+    val mimicCodecMode: MimicCodecMode = MimicCodecMode.MIXED
 ) {
     val serverPort: Int get() = serverPorts.firstOrNull() ?: 3478
     val directChannelCount: Int get() = if (serverPorts.size > 1) serverPorts.size else parallelChannels
